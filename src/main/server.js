@@ -16,6 +16,11 @@ if (fs.existsSync(cwdEnvPath)) {
   dotenv.config();
 }
 
+function getDailyQuotaFromEnv() {
+  const parsed = Number(process.env.DAILY_MESSAGE_QUOTA);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 100;
+}
+
 const CONFIG = Object.freeze({
   driverPort: Number(process.env.DRIVER_PORT || 1212),
   driverApiKey: process.env.DRIVER_API_KEY || '',
@@ -23,6 +28,7 @@ const CONFIG = Object.freeze({
   evoPort: Number(process.env.EVO_PORT || 4545),
   evoApiKey: process.env.AUTHENTICATION_API_KEY || process.env.EVO_API_KEY || '',
   defaultInstanceName: process.env.DEFAULT_INSTANCE_NAME || 'edumatic',
+  dailyMessageQuota: getDailyQuotaFromEnv(),
   liveAppUrl: process.env.LIVE_APP_URL || '',
   liveAppApiKey: process.env.LIVE_APP_API_KEY || '',
 });
@@ -101,6 +107,11 @@ const EVO_ENDPOINTS = Object.freeze({
 let evoChild = null;
 let shuttingDown = false;
 
+const dailyTracker = {
+  date: new Date().toISOString().slice(0, 10),
+  sentCount: 0,
+};
+
 /**
  * @param {string} message
  */
@@ -109,6 +120,26 @@ function log(message) {
 }
 
 log(`Driver configuration: ${JSON.stringify(CONFIG, null, 2)}`);
+
+function getTodayKey() {
+  return new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+}
+
+function getQuotaStatus() {
+  const today = getTodayKey();
+  if (dailyTracker.date !== today) {
+    dailyTracker.date = today;
+    dailyTracker.sentCount = 0;
+  }
+
+  const dailyQuota = getDailyQuotaFromEnv();
+  return {
+    date: dailyTracker.date,
+    dailyQuota,
+    sentCount: dailyTracker.sentCount,
+    remaining: Math.max(0, dailyQuota - dailyTracker.sentCount),
+  };
+}
 
 /**
  * @param {string} a
@@ -133,7 +164,7 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMANDS.CUSTOM) {
     stdio: ['inherit', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      SERVER_PORT: String(CONFIG.evoPort),
+      DRIVER_PORT: String(CONFIG.evoPort),
     },
     windowsHide: true,
     shell: usesCmdScript,
@@ -338,12 +369,10 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
   const rawInstances = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.FETCH_ALL);
   const list = normalizeInstanceList(rawInstances);
 
-  // Enforce single active instance matching the configured name
   await cleanupOtherInstances(list, instanceName);
 
   const matchingEntry = list.find((entry) => getInstanceName(entry, '') === instanceName) || null;
 
-  // Target instance does not exist -> create it and prompt QR scan
   if (!matchingEntry) {
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
     await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CREATE, {
@@ -358,11 +387,9 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
     return;
   }
 
-  // Target instance exists -> check state, connect if needed, or prompt QR rescan
   const activeName = getInstanceName(matchingEntry, instanceName);
   log(`Target instance "${activeName}" found. Checking connection state...`);
 
-  // Brief pause so startup auto-connect can finish initializing existing DB instances
   await new Promise((resolve) => setTimeout(resolve, 2500));
 
   let statePayload = null;
@@ -412,7 +439,16 @@ function startExpressDriver() {
     return next();
   });
 
-  // Business endpoint: calls internal Evolution API & notifies live app
+  // Check current daily quota & sent count (read directly from env)
+  app.get('/api/driver/quota', (_req, res) => {
+    const quota = getQuotaStatus();
+    return res.status(200).json({
+      success: true,
+      ...quota,
+    });
+  });
+
+  // Business endpoint: enforces daily quota from env, calls internal Evolution API & notifies live app
   app.post('/api/driver/send-text', async (req, res, next) => {
     try {
       const { number, text, instanceName = CONFIG.defaultInstanceName } = req.body || {};
@@ -420,10 +456,24 @@ function startExpressDriver() {
         return res.status(400).json({ error: 'number and text are required' });
       }
 
+      const quota = getQuotaStatus();
+      if (quota.sentCount >= quota.dailyQuota) {
+        return res.status(429).json({
+          success: false,
+          error: 'Daily message sending quota reached',
+          date: quota.date,
+          dailyQuota: quota.dailyQuota,
+          sentCount: quota.sentCount,
+        });
+      }
+
       const evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
         params: [instanceName],
         body: { number, text },
       });
+
+      dailyTracker.sentCount += 1;
+      const updatedQuota = getQuotaStatus();
 
       let liveAppStatus = null;
       if (CONFIG.liveAppUrl) {
@@ -447,6 +497,7 @@ function startExpressDriver() {
       return res.status(200).json({
         success: true,
         instanceName,
+        quota: updatedQuota,
         evoResult,
         liveAppStatus,
       });
