@@ -21,6 +21,11 @@ function getDailyQuotaFromEnv() {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 100;
 }
 
+function getPositiveNumberFromEnv(name, fallback) {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 const CONFIG = Object.freeze({
   driverPort: Number(process.env.DRIVER_PORT || 1212),
   driverApiKey: process.env.DRIVER_API_KEY || '',
@@ -29,8 +34,16 @@ const CONFIG = Object.freeze({
   evoApiKey: process.env.AUTHENTICATION_API_KEY || process.env.EVO_API_KEY || '',
   defaultInstanceName: process.env.DEFAULT_INSTANCE_NAME || 'edumatic',
   dailyMessageQuota: getDailyQuotaFromEnv(),
-  liveAppUrl: process.env.LIVE_APP_URL || '',
-  liveAppApiKey: process.env.LIVE_APP_API_KEY || '',
+  appUrl: process.env.APP_URL || '',
+  appHealthUrl: process.env.APP_HEALTH_URL || '',
+  appNotificationUrl: process.env.APP_NOTIFICATION_URL || '',
+  appApiKey: process.env.APP_API_KEY || '',
+  healthIntervalMinutes: getPositiveNumberFromEnv('HEALTH_CHECK_INTERVAL_MINUTES', 1),
+  workingHoursStart: process.env.WORKING_HOURS_START || '09:00',
+  workingHoursEnd: process.env.WORKING_HOURS_END || '18:00',
+  minSendDelayMinutes: getPositiveNumberFromEnv('MIN_SEND_DELAY_MINUTES', 1),
+  maxSendDelayMinutes: getPositiveNumberFromEnv('MAX_SEND_DELAY_MINUTES', 3),
+  pollIntervalMinutes: getPositiveNumberFromEnv('POLL_INTERVAL_MINUTES', 1),
 });
 
 const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
@@ -106,6 +119,10 @@ const EVO_ENDPOINTS = Object.freeze({
 /** @type {import('node:child_process').ChildProcess | null} */
 let evoChild = null;
 let shuttingDown = false;
+/** @type {NodeJS.Timeout | null} */
+let healthTimer = null;
+/** @type {NodeJS.Timeout | null} */
+let loopTimer = null;
 
 const dailyTracker = {
   date: new Date().toISOString().slice(0, 10),
@@ -142,6 +159,43 @@ function getQuotaStatus() {
 }
 
 /**
+ * Parse "HH:MM" into minutes since midnight.
+ * @param {string} hhmm
+ * @returns {number | null}
+ */
+function parseMinutesOfDay(hhmm) {
+  if (typeof hhmm !== 'string') return null;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+function isWithinWorkingHours() {
+  const startMin = parseMinutesOfDay(CONFIG.workingHoursStart);
+  const endMin = parseMinutesOfDay(CONFIG.workingHoursEnd);
+  if (startMin === null || endMin === null) return true;
+
+  const now = new Date();
+  const currentMin = now.getHours() * 60 + now.getMinutes();
+
+  if (startMin <= endMin) {
+    return currentMin >= startMin && currentMin <= endMin;
+  }
+  // Overnight window (e.g. 20:00 to 04:00)
+  return currentMin >= startMin || currentMin <= endMin;
+}
+
+function getSendDelayMs() {
+  const minMinutes = Math.min(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
+  const maxMinutes = Math.max(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
+  const delayMinutes = minMinutes + Math.random() * (maxMinutes - minMinutes);
+  return Math.round(delayMinutes * 60 * 1000);
+}
+
+/**
  * @param {string} a
  * @param {string} b
  */
@@ -164,7 +218,7 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMANDS.CUSTOM) {
     stdio: ['inherit', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      DRIVER_PORT: String(CONFIG.evoPort),
+      SERVER_PORT: String(CONFIG.evoPort),
     },
     windowsHide: true,
     shell: usesCmdScript,
@@ -420,6 +474,261 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
   promptQrScanInShell(activeName, true);
 }
 
+/**
+ * Check current phoneNumber and connectionState from Evolution API.
+ * Extra details are commented out for now.
+ * @param {string} [instanceName]
+ */
+async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
+  let phoneNumber = 'unknown';
+  let connectionState = 'error';
+
+  try {
+    const rawInstances = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.FETCH_ALL, {
+      timeoutMs: 5000,
+    });
+    const list = normalizeInstanceList(rawInstances);
+    const matching = list.find((entry) => getInstanceName(entry, '') === instanceName) || list[0] || null;
+    if (matching) {
+      phoneNumber = getInstanceNumber(matching);
+    }
+
+    const statePayload = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECTION_STATE, {
+      params: [instanceName],
+      timeoutMs: 5000,
+    });
+    connectionState = getConnectionState(statePayload || matching);
+  } catch {
+    connectionState = 'error';
+  }
+
+  return {
+    phoneNumber,
+    connectionState,
+  };
+}
+
+// Commented out extra health/metrics helper for future use when needed:
+// async function getExtendedHealthDetails(instanceName = CONFIG.defaultInstanceName) {
+//   return {
+//     instanceName,
+//     connected: connectionState === 'open' || connectionState === 'connected',
+//     checkedAt: new Date().toISOString(),
+//     quota: getQuotaStatus(),
+//     withinWorkingHours: isWithinWorkingHours(),
+//   };
+// }
+
+/**
+ * Push phoneNumber and connectionState to the app health webhook.
+ */
+async function pushHealthToApp() {
+  const health = await getInstanceHealth(CONFIG.defaultInstanceName);
+  if (!CONFIG.appHealthUrl) return health;
+
+  try {
+    const res = await fetch(CONFIG.appHealthUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
+      },
+      body: JSON.stringify(health),
+      signal: AbortSignal.timeout(8000),
+    });
+    log(`Pushed health (phone=${health.phoneNumber}, state=${health.connectionState}) -> HTTP ${res.status}`);
+  } catch (err) {
+    log(`Failed to push health to app: ${err.message}`);
+  }
+
+  return health;
+}
+
+function startHealthReporter() {
+  if (!CONFIG.appHealthUrl) {
+    log('APP_HEALTH_URL not set; periodic health push is disabled.');
+    return;
+  }
+  if (healthTimer) clearInterval(healthTimer);
+
+  log(`Starting health reporter every ${CONFIG.healthIntervalMinutes / 1000}s -> ${CONFIG.appHealthUrl}`);
+  pushHealthToApp();
+  healthTimer = setInterval(() => {
+    if (!shuttingDown) {
+      pushHealthToApp();
+    }
+  }, CONFIG.healthIntervalMinutes);
+}
+
+/**
+ * GET request to appNotificationUrl to fetch 1 pending notification.
+ * Expected response: { number, text, notification_id, notifications_persons_id } (or wrapped in .data).
+ */
+async function requestSingleNotificationFromApp() {
+  const res = await fetch(CONFIG.appNotificationUrl, {
+    method: 'GET',
+    headers: {
+      ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
+    },
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Notification GET failed with HTTP ${res.status}`);
+  }
+
+  const rawText = await res.text();
+  if (!rawText) return null;
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+
+  if (!parsed || typeof parsed !== 'object') return null;
+  const item = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+  if (!item.number || !item.text) return null;
+
+  return {
+    number: String(item.number),
+    text: String(item.text),
+    notification_id: item.notification_id ?? null,
+    notifications_persons_id: item.notifications_persons_id ?? null,
+  };
+}
+
+/**
+ * Send message result (sent or failed) to CONFIG.appUrl.
+ * @param {{ notification_id: any, notifications_persons_id: any, status: 'sent' | 'failed', error?: string }} payload
+ */
+async function reportNotificationStatusToApp(payload) {
+  if (!CONFIG.appUrl) return;
+
+  try {
+    const res = await fetch(CONFIG.appUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    log(`Reported status "${payload.status}" to app -> HTTP ${res.status}`);
+  } catch (err) {
+    log(`Failed to report status to app: ${err.message}`);
+  }
+}
+
+/**
+ * @param {number} ms
+ */
+function scheduleNextLoopTick(ms) {
+  if (shuttingDown) return;
+  if (loopTimer) clearTimeout(loopTimer);
+  loopTimer = setTimeout(() => {
+    runNotificationPullCycle();
+  }, ms);
+}
+
+async function runNotificationPullCycle() {
+  if (shuttingDown) return;
+
+  const defaultWaitMs = CONFIG.pollIntervalMinutes * 60 * 1000;
+
+  try {
+    if (!CONFIG.appNotificationUrl) {
+      scheduleNextLoopTick(defaultWaitMs);
+      return;
+    }
+
+    const quota = getQuotaStatus();
+    if (quota.sentCount >= quota.dailyQuota) {
+      log(`Daily quota reached (${quota.sentCount}/${quota.dailyQuota}). Waiting ${CONFIG.pollIntervalMinutes}m.`);
+      scheduleNextLoopTick(defaultWaitMs);
+      return;
+    }
+
+    if (!isWithinWorkingHours()) {
+      log(
+        `Outside working hours (${CONFIG.workingHoursStart} - ${CONFIG.workingHoursEnd}). Waiting ${CONFIG.pollIntervalMinutes}m.`,
+      );
+      scheduleNextLoopTick(defaultWaitMs);
+      return;
+    }
+
+    const notification = await requestSingleNotificationFromApp();
+    if (!notification) {
+      log(`No pending notification returned. Checking again in ${CONFIG.pollIntervalMinutes}m.`);
+      scheduleNextLoopTick(defaultWaitMs);
+      return;
+    }
+
+    const delayMs = getSendDelayMs();
+    const delaySec = Math.round(delayMs / 1000);
+    log(`Notification received for ${notification.number}. Waiting ${delaySec}s before sending...`);
+
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (shuttingDown) return;
+
+    const freshQuota = getQuotaStatus();
+    if (freshQuota.sentCount >= freshQuota.dailyQuota) {
+      log(`Daily quota reached before sending (${freshQuota.sentCount}/${freshQuota.dailyQuota}).`);
+      scheduleNextLoopTick(defaultWaitMs);
+      return;
+    }
+
+    try {
+      await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
+        params: [CONFIG.defaultInstanceName],
+        body: {
+          number: notification.number,
+          text: notification.text,
+        },
+      });
+
+      dailyTracker.sentCount += 1;
+      const afterQuota = getQuotaStatus();
+      log(`Sent notification to ${notification.number}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
+
+      await reportNotificationStatusToApp({
+        notification_id: notification.notification_id,
+        notifications_persons_id: notification.notifications_persons_id,
+        status: 'sent',
+      });
+    } catch (sendErr) {
+      log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
+
+      await reportNotificationStatusToApp({
+        notification_id: notification.notification_id,
+        notifications_persons_id: notification.notifications_persons_id,
+        status: 'failed',
+        error: sendErr.message,
+      });
+    }
+
+    const nextDelayMs = getSendDelayMs();
+    log(`Waiting ${Math.round(nextDelayMs / 1000)}s before requesting next notification...`);
+    scheduleNextLoopTick(nextDelayMs);
+  } catch (err) {
+    log(`Notification loop error: ${err.message}`);
+    scheduleNextLoopTick(defaultWaitMs);
+  }
+}
+
+function startNotificationLoop() {
+  if (!CONFIG.appNotificationUrl) {
+    log('APP_NOTIFICATION_URL not set; automatic notification pull loop is disabled.');
+    return;
+  }
+  log(
+    `Starting notification loop (working hours ${CONFIG.workingHoursStart}-${CONFIG.workingHoursEnd}, delay ${CONFIG.minSendDelayMinutes}-${CONFIG.maxSendDelayMinutes}m)`,
+  );
+  scheduleNextLoopTick(2000);
+}
+
 function startExpressDriver() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
@@ -439,6 +748,15 @@ function startExpressDriver() {
     return next();
   });
 
+  // Health API: returns phoneNumber and connectionState
+  app.get('/api/driver/health', async (_req, res) => {
+    const health = await getInstanceHealth(CONFIG.defaultInstanceName);
+    return res.status(200).json({
+      success: true,
+      ...health,
+    });
+  });
+
   // Check current daily quota & sent count (read directly from env)
   app.get('/api/driver/quota', (_req, res) => {
     const quota = getQuotaStatus();
@@ -448,10 +766,17 @@ function startExpressDriver() {
     });
   });
 
-  // Business endpoint: enforces daily quota from env, calls internal Evolution API & notifies live app
+  // Business endpoint: enforces daily quota from env, calls internal Evolution API & notifies app
   app.post('/api/driver/send-text', async (req, res, next) => {
     try {
-      const { number, text, instanceName = CONFIG.defaultInstanceName } = req.body || {};
+      const {
+        number,
+        text,
+        instanceName = CONFIG.defaultInstanceName,
+        notification_id = null,
+        notifications_persons_id = null,
+      } = req.body || {};
+
       if (!number || !text) {
         return res.status(400).json({ error: 'number and text are required' });
       }
@@ -467,39 +792,36 @@ function startExpressDriver() {
         });
       }
 
-      const evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
-        params: [instanceName],
-        body: { number, text },
-      });
+      let evoResult = null;
+      try {
+        evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
+          params: [instanceName],
+          body: { number, text },
+        });
+      } catch (sendErr) {
+        await reportNotificationStatusToApp({
+          notification_id,
+          notifications_persons_id,
+          status: 'failed',
+          error: sendErr.message,
+        });
+        throw sendErr;
+      }
 
       dailyTracker.sentCount += 1;
       const updatedQuota = getQuotaStatus();
 
-      let liveAppStatus = null;
-      if (CONFIG.liveAppUrl) {
-        const liveRes = await fetch(CONFIG.liveAppUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(CONFIG.liveAppApiKey ? { 'x-api-key': CONFIG.liveAppApiKey } : {}),
-          },
-          body: JSON.stringify({
-            event: 'whatsapp_message_sent',
-            instanceName,
-            number,
-            evoResult,
-          }),
-          signal: AbortSignal.timeout(10000),
-        });
-        liveAppStatus = liveRes.status;
-      }
+      await reportNotificationStatusToApp({
+        notification_id,
+        notifications_persons_id,
+        status: 'sent',
+      });
 
       return res.status(200).json({
         success: true,
         instanceName,
         quota: updatedQuota,
         evoResult,
-        liveAppStatus,
       });
     } catch (err) {
       return next(err);
@@ -527,6 +849,9 @@ function cleanupAndExit(code = 0) {
   if (shuttingDown && code === 0) return;
   shuttingDown = true;
 
+  if (healthTimer) clearInterval(healthTimer);
+  if (loopTimer) clearTimeout(loopTimer);
+
   if (evoChild && !evoChild.killed) {
     log('Terminating Evolution API child process...');
     evoChild.kill('SIGTERM');
@@ -544,6 +869,8 @@ process.on('SIGTERM', () => cleanupAndExit(0));
     await waitForEvolutionApi();
     await bootstrapWhatsAppInstance(CONFIG.defaultInstanceName);
     startExpressDriver();
+    startHealthReporter();
+    startNotificationLoop();
   } catch (err) {
     log(`Fatal startup error: ${(err && err.message) || err}`);
     cleanupAndExit(1);
