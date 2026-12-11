@@ -4,6 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const dotenv = require('dotenv');
 const express = require('express');
+const {
+  getTodayDateString,
+  initSqliteDatabase,
+  getQuotaStatus: getDbQuotaStatus,
+  saveNotificationLog,
+  getEnvChangeReportByDate,
+  closeSqliteDatabase,
+} = require('./db/sqlite');
 
 // Load .env from current working directory or beside executable
 const cwdEnvPath = path.resolve(process.cwd(), '.env');
@@ -53,7 +61,25 @@ const CONFIG = Object.freeze({
   minSendDelayMinutes: getPositiveNumberFromEnv('MIN_SEND_DELAY_MINUTES', 1),
   maxSendDelayMinutes: getPositiveNumberFromEnv('MAX_SEND_DELAY_MINUTES', 3),
   pollIntervalMinutes: getPositiveNumberFromEnv('POLL_INTERVAL_MINUTES', 1),
+  sqliteDbPath: process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), 'data', 'driver.sqlite'),
 });
+
+const TRACKED_ENV_KEYS = Object.freeze([
+  'DRIVER_PORT',
+  'EVO_HOST',
+  'EVO_PORT',
+  'DEFAULT_INSTANCE_NAME',
+  'DAILY_MESSAGE_QUOTA',
+  'APP_URL',
+  'APP_HEALTH_URL',
+  'APP_NOTIFICATION_URL',
+  'HEALTH_CHECK_INTERVAL_MINUTES',
+  'WORKING_HOURS_START',
+  'WORKING_HOURS_END',
+  'MIN_SEND_DELAY_MINUTES',
+  'MAX_SEND_DELAY_MINUTES',
+  'POLL_INTERVAL_MINUTES',
+]);
 
 const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
 
@@ -132,11 +158,7 @@ let shuttingDown = false;
 let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
 let loopTimer = null;
-
-const dailyTracker = {
-  date: new Date().toISOString().slice(0, 10),
-  sentCount: 0,
-};
+let currentSenderPhone = 'unknown';
 
 /**
  * @param {string} message
@@ -145,26 +167,8 @@ function log(message) {
   console.log(`[ParentServer ${new Date().toISOString()}] ${message}`);
 }
 
-log(`Driver configuration: ${JSON.stringify(CONFIG, null, 2)}`);
-
-function getTodayKey() {
-  return new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-}
-
 function getQuotaStatus() {
-  const today = getTodayKey();
-  if (dailyTracker.date !== today) {
-    dailyTracker.date = today;
-    dailyTracker.sentCount = 0;
-  }
-
-  const dailyQuota = getDailyQuotaFromEnv();
-  return {
-    date: dailyTracker.date,
-    dailyQuota,
-    sentCount: dailyTracker.sentCount,
-    remaining: Math.max(0, dailyQuota - dailyTracker.sentCount),
-  };
+  return getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString());
 }
 
 /**
@@ -513,6 +517,9 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
 
   const state = getConnectionState(statePayload || matchingEntry);
   const number = getInstanceNumber(matchingEntry);
+  if (number && number !== 'unknown') {
+    currentSenderPhone = number;
+  }
 
   if (state === 'open' || state === 'connected') {
     log(`Instance "${activeName}" with number ${number} has started and is ready.`);
@@ -532,7 +539,6 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
 
 /**
  * Check current phoneNumber and connectionState from Evolution API.
- * Extra details are commented out for now.
  * @param {string} [instanceName]
  */
 async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
@@ -547,6 +553,9 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
     const matching = list.find((entry) => getInstanceName(entry, '') === instanceName) || list[0] || null;
     if (matching) {
       phoneNumber = getInstanceNumber(matching);
+      if (phoneNumber && phoneNumber !== 'unknown') {
+        currentSenderPhone = phoneNumber;
+      }
     }
 
     const statePayload = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECTION_STATE, {
@@ -563,17 +572,6 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
     connectionState,
   };
 }
-
-// Commented out extra health/metrics helper for future use when needed:
-// async function getExtendedHealthDetails(instanceName = CONFIG.defaultInstanceName) {
-//   return {
-//     instanceName,
-//     connected: connectionState === 'open' || connectionState === 'connected',
-//     checkedAt: new Date().toISOString(),
-//     quota: getQuotaStatus(),
-//     withinWorkingHours: isWithinWorkingHours(),
-//   };
-// }
 
 /**
  * Push phoneNumber and connectionState to the app health webhook.
@@ -728,11 +726,24 @@ async function runNotificationPullCycle() {
 
     log(`Notification received for ${notification.number}. Checking WhatsApp & sending immediately...`);
 
+    const activeQuota = getQuotaStatus();
+
     try {
       const check = await isNumberOnWhatsApp(notification.number, CONFIG.defaultInstanceName);
       if (!check.exists) {
         const reason = `Number ${notification.number} is not registered on WhatsApp`;
         log(reason);
+
+        saveNotificationLog({
+          notifications_id: notification.notifications_id,
+          notifications_persons_id: notification.notifications_persons_id,
+          sender_phone_number: currentSenderPhone,
+          recipient_phone_number: notification.number,
+          status: 'failed',
+          error: reason,
+          dailyQuota: activeQuota.dailyQuota,
+          quotaLeft: activeQuota.remaining,
+        });
 
         await reportNotificationStatusToApp({
           notifications_id: notification.notifications_id,
@@ -749,7 +760,18 @@ async function runNotificationPullCycle() {
           },
         });
 
-        dailyTracker.sentCount += 1;
+        const quotaLeftAfterSend = Math.max(0, activeQuota.remaining - 1);
+
+        saveNotificationLog({
+          notifications_id: notification.notifications_id,
+          notifications_persons_id: notification.notifications_persons_id,
+          sender_phone_number: currentSenderPhone,
+          recipient_phone_number: check.cleanedNumber,
+          status: 'sent',
+          dailyQuota: activeQuota.dailyQuota,
+          quotaLeft: quotaLeftAfterSend,
+        });
+
         const afterQuota = getQuotaStatus();
         log(`Sent notification to ${check.cleanedNumber}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
 
@@ -761,6 +783,17 @@ async function runNotificationPullCycle() {
       }
     } catch (sendErr) {
       log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
+
+      saveNotificationLog({
+        notifications_id: notification.notifications_id,
+        notifications_persons_id: notification.notifications_persons_id,
+        sender_phone_number: currentSenderPhone,
+        recipient_phone_number: notification.number,
+        status: 'failed',
+        error: sendErr.message,
+        dailyQuota: activeQuota.dailyQuota,
+        quotaLeft: activeQuota.remaining,
+      });
 
       await reportNotificationStatusToApp({
         notifications_id: notification.notifications_id,
@@ -818,12 +851,24 @@ function startExpressDriver() {
     });
   });
 
-  // Check current daily quota & sent count (read directly from env)
+  // Check current daily quota & sent count (derived from notification_logs + live .env quota)
   app.get('/api/driver/quota', (_req, res) => {
     const quota = getQuotaStatus();
     return res.status(200).json({
       success: true,
       ...quota,
+    });
+  });
+
+  // Env change report by local date (YYYY-MM-DD)
+  app.get('/api/driver/env-report', (req, res) => {
+    const dateKey =
+      typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : getTodayDateString();
+    const report = getEnvChangeReportByDate(dateKey);
+    return res.status(200).json({
+      success: true,
+      date: dateKey,
+      report,
     });
   });
 
@@ -867,6 +912,17 @@ function startExpressDriver() {
           body: { number: check.cleanedNumber, text },
         });
       } catch (sendErr) {
+        saveNotificationLog({
+          notifications_id,
+          notifications_persons_id,
+          sender_phone_number: currentSenderPhone,
+          recipient_phone_number: number,
+          status: 'failed',
+          error: sendErr.message,
+          dailyQuota: quota.dailyQuota,
+          quotaLeft: quota.remaining,
+        });
+
         await reportNotificationStatusToApp({
           notifications_id,
           notifications_persons_id,
@@ -876,7 +932,18 @@ function startExpressDriver() {
         throw sendErr;
       }
 
-      dailyTracker.sentCount += 1;
+      const quotaLeftAfterSend = Math.max(0, quota.remaining - 1);
+
+      saveNotificationLog({
+        notifications_id,
+        notifications_persons_id,
+        sender_phone_number: currentSenderPhone,
+        recipient_phone_number: number,
+        status: 'sent',
+        dailyQuota: quota.dailyQuota,
+        quotaLeft: quotaLeftAfterSend,
+      });
+
       const updatedQuota = getQuotaStatus();
 
       await reportNotificationStatusToApp({
@@ -925,6 +992,8 @@ function cleanupAndExit(code = 0) {
     evoChild.kill('SIGTERM');
   }
 
+  closeSqliteDatabase();
+
   setTimeout(() => process.exit(code), 300);
 }
 
@@ -933,6 +1002,11 @@ process.on('SIGTERM', () => cleanupAndExit(0));
 
 (async () => {
   try {
+    initSqliteDatabase({
+      dbPath: CONFIG.sqliteDbPath,
+      trackedEnvKeys: TRACKED_ENV_KEYS,
+      onLog: log,
+    });
     startEvolutionApiProcess(EVO_COMMANDS.CUSTOM);
     await waitForEvolutionApi();
     await bootstrapWhatsAppInstance(CONFIG.defaultInstanceName);
