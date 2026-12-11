@@ -26,6 +26,15 @@ function getPositiveNumberFromEnv(name, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/**
+ * Convert minutes (supports decimals like 0.5 for 30s) to milliseconds.
+ * @param {number} minutes
+ * @returns {number}
+ */
+function minutesToMs(minutes) {
+  return Math.round(minutes * 60 * 1000);
+}
+
 const CONFIG = Object.freeze({
   driverPort: Number(process.env.DRIVER_PORT || 1212),
   driverApiKey: process.env.DRIVER_API_KEY || '',
@@ -38,7 +47,7 @@ const CONFIG = Object.freeze({
   appHealthUrl: process.env.APP_HEALTH_URL || '',
   appNotificationUrl: process.env.APP_NOTIFICATION_URL || '',
   appApiKey: process.env.APP_API_KEY || '',
-  healthIntervalMinutes: getPositiveNumberFromEnv('HEALTH_CHECK_INTERVAL_MINUTES', 1),
+  healthIntervalMinute: getPositiveNumberFromEnv('HEALTH_CHECK_INTERVAL_MINUTES', 1),
   workingHoursStart: process.env.WORKING_HOURS_START || '09:00',
   workingHoursEnd: process.env.WORKING_HOURS_END || '18:00',
   minSendDelayMinutes: getPositiveNumberFromEnv('MIN_SEND_DELAY_MINUTES', 1),
@@ -192,7 +201,7 @@ function getSendDelayMs() {
   const minMinutes = Math.min(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
   const maxMinutes = Math.max(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
   const delayMinutes = minMinutes + Math.random() * (maxMinutes - minMinutes);
-  return Math.round(delayMinutes * 60 * 1000);
+  return minutesToMs(delayMinutes);
 }
 
 /**
@@ -375,6 +384,53 @@ function getInstanceNumber(item) {
 }
 
 /**
+ * Normalize phone input to digits for Evolution API number checks/sends.
+ * @param {string | number} rawNumber
+ * @returns {string}
+ */
+function sanitizePhoneNumber(rawNumber) {
+  return String(rawNumber || '')
+    .replace(/[^\d]/g, '')
+    .trim();
+}
+
+/**
+ * Check if a phone number exists on WhatsApp via Evolution API.
+ * @param {string | number} rawNumber
+ * @param {string} [instanceName]
+ * @returns {Promise<{ exists: boolean, cleanedNumber: string, jid?: string }>}
+ */
+async function isNumberOnWhatsApp(rawNumber, instanceName = CONFIG.defaultInstanceName) {
+  const cleanedNumber = sanitizePhoneNumber(rawNumber);
+  if (!cleanedNumber) {
+    return { exists: false, cleanedNumber: '' };
+  }
+
+  const result = await callEvoEndpoint(EVO_ENDPOINTS.CHAT.CHECK_WHATSAPP_NUMBERS, {
+    params: [instanceName],
+    body: { numbers: [cleanedNumber] },
+    timeoutMs: 10000,
+  });
+
+  const list = Array.isArray(result)
+    ? result
+    : Array.isArray(result?.data)
+      ? result.data
+      : Array.isArray(result?.numbers)
+        ? result.numbers
+        : [];
+
+  const match = list[0] || null;
+  const exists = Boolean(match && (match.exists === true || match.isRegistered === true || match.jid || match.wuid));
+
+  return {
+    exists,
+    cleanedNumber,
+    jid: match?.jid || match?.wuid,
+  };
+}
+
+/**
  * @param {string} instanceName
  * @param {boolean} isRescan
  */
@@ -551,18 +607,19 @@ function startHealthReporter() {
   }
   if (healthTimer) clearInterval(healthTimer);
 
-  log(`Starting health reporter every ${CONFIG.healthIntervalMinutes / 1000}s -> ${CONFIG.appHealthUrl}`);
+  const intervalMs = minutesToMs(CONFIG.healthIntervalMinute);
+  log(`Starting health reporter every ${CONFIG.healthIntervalMinute}m -> ${CONFIG.appHealthUrl}`);
   pushHealthToApp();
   healthTimer = setInterval(() => {
     if (!shuttingDown) {
       pushHealthToApp();
     }
-  }, CONFIG.healthIntervalMinutes);
+  }, intervalMs);
 }
 
 /**
  * GET request to appNotificationUrl to fetch 1 pending notification.
- * Expected response: { number, text, notification_id, notifications_persons_id } (or wrapped in .data).
+ * Expected response: { phone_number, text, notifications_id, notifications_persons_id } (or wrapped in .data).
  */
 async function requestSingleNotificationFromApp() {
   const res = await fetch(CONFIG.appNotificationUrl, {
@@ -572,6 +629,8 @@ async function requestSingleNotificationFromApp() {
     },
     signal: AbortSignal.timeout(10000),
   });
+
+  log(`Requested notification from app -> HTTP ${res.status}`);
 
   if (!res.ok) {
     throw new Error(`Notification GET failed with HTTP ${res.status}`);
@@ -589,19 +648,19 @@ async function requestSingleNotificationFromApp() {
 
   if (!parsed || typeof parsed !== 'object') return null;
   const item = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-  if (!item.number || !item.text) return null;
+  if (!item.phone_number || !item.text) return null;
 
   return {
-    number: String(item.number),
+    number: String(item.phone_number),
     text: String(item.text),
-    notification_id: item.notification_id ?? null,
+    notifications_id: item.notifications_id ?? null,
     notifications_persons_id: item.notifications_persons_id ?? null,
   };
 }
 
 /**
  * Send message result (sent or failed) to CONFIG.appUrl.
- * @param {{ notification_id: any, notifications_persons_id: any, status: 'sent' | 'failed', error?: string }} payload
+ * @param {{ notifications_id: any, notifications_persons_id: any, status: 'sent' | 'failed', error?: string }} payload
  */
 async function reportNotificationStatusToApp(payload) {
   if (!CONFIG.appUrl) return;
@@ -636,18 +695,19 @@ function scheduleNextLoopTick(ms) {
 async function runNotificationPullCycle() {
   if (shuttingDown) return;
 
-  const defaultWaitMs = CONFIG.pollIntervalMinutes * 60 * 1000;
+  const idleWaitMs = minutesToMs(CONFIG.pollIntervalMinutes);
+  const nextSendDelayMs = getSendDelayMs();
 
   try {
     if (!CONFIG.appNotificationUrl) {
-      scheduleNextLoopTick(defaultWaitMs);
+      scheduleNextLoopTick(idleWaitMs);
       return;
     }
 
     const quota = getQuotaStatus();
     if (quota.sentCount >= quota.dailyQuota) {
       log(`Daily quota reached (${quota.sentCount}/${quota.dailyQuota}). Waiting ${CONFIG.pollIntervalMinutes}m.`);
-      scheduleNextLoopTick(defaultWaitMs);
+      scheduleNextLoopTick(idleWaitMs);
       return;
     }
 
@@ -655,66 +715,66 @@ async function runNotificationPullCycle() {
       log(
         `Outside working hours (${CONFIG.workingHoursStart} - ${CONFIG.workingHoursEnd}). Waiting ${CONFIG.pollIntervalMinutes}m.`,
       );
-      scheduleNextLoopTick(defaultWaitMs);
+      scheduleNextLoopTick(idleWaitMs);
       return;
     }
 
     const notification = await requestSingleNotificationFromApp();
     if (!notification) {
       log(`No pending notification returned. Checking again in ${CONFIG.pollIntervalMinutes}m.`);
-      scheduleNextLoopTick(defaultWaitMs);
+      scheduleNextLoopTick(idleWaitMs);
       return;
     }
 
-    const delayMs = getSendDelayMs();
-    const delaySec = Math.round(delayMs / 1000);
-    log(`Notification received for ${notification.number}. Waiting ${delaySec}s before sending...`);
-
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
-    if (shuttingDown) return;
-
-    const freshQuota = getQuotaStatus();
-    if (freshQuota.sentCount >= freshQuota.dailyQuota) {
-      log(`Daily quota reached before sending (${freshQuota.sentCount}/${freshQuota.dailyQuota}).`);
-      scheduleNextLoopTick(defaultWaitMs);
-      return;
-    }
+    log(`Notification received for ${notification.number}. Checking WhatsApp & sending immediately...`);
 
     try {
-      await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
-        params: [CONFIG.defaultInstanceName],
-        body: {
-          number: notification.number,
-          text: notification.text,
-        },
-      });
+      const check = await isNumberOnWhatsApp(notification.number, CONFIG.defaultInstanceName);
+      if (!check.exists) {
+        const reason = `Number ${notification.number} is not registered on WhatsApp`;
+        log(reason);
 
-      dailyTracker.sentCount += 1;
-      const afterQuota = getQuotaStatus();
-      log(`Sent notification to ${notification.number}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
+        await reportNotificationStatusToApp({
+          notifications_id: notification.notifications_id,
+          notifications_persons_id: notification.notifications_persons_id,
+          status: 'failed',
+          error: reason,
+        });
+      } else {
+        await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
+          params: [CONFIG.defaultInstanceName],
+          body: {
+            number: check.cleanedNumber,
+            text: notification.text,
+          },
+        });
 
-      await reportNotificationStatusToApp({
-        notification_id: notification.notification_id,
-        notifications_persons_id: notification.notifications_persons_id,
-        status: 'sent',
-      });
+        dailyTracker.sentCount += 1;
+        const afterQuota = getQuotaStatus();
+        log(`Sent notification to ${check.cleanedNumber}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
+
+        await reportNotificationStatusToApp({
+          notifications_id: notification.notifications_id,
+          notifications_persons_id: notification.notifications_persons_id,
+          status: 'sent',
+        });
+      }
     } catch (sendErr) {
       log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
 
       await reportNotificationStatusToApp({
-        notification_id: notification.notification_id,
+        notifications_id: notification.notifications_id,
         notifications_persons_id: notification.notifications_persons_id,
         status: 'failed',
         error: sendErr.message,
       });
     }
 
-    const nextDelayMs = getSendDelayMs();
-    log(`Waiting ${Math.round(nextDelayMs / 1000)}s before requesting next notification...`);
-    scheduleNextLoopTick(nextDelayMs);
+    log(`Waiting ${Math.round(nextSendDelayMs / 1000)}s before next send window...`);
+    scheduleNextLoopTick(nextSendDelayMs);
   } catch (err) {
     log(`Notification loop error: ${err.message}`);
-    scheduleNextLoopTick(defaultWaitMs);
+    scheduleNextLoopTick(idleWaitMs);
   }
 }
 
@@ -723,10 +783,11 @@ function startNotificationLoop() {
     log('APP_NOTIFICATION_URL not set; automatic notification pull loop is disabled.');
     return;
   }
+  const initialDelayMs = getSendDelayMs();
   log(
-    `Starting notification loop (working hours ${CONFIG.workingHoursStart}-${CONFIG.workingHoursEnd}, delay ${CONFIG.minSendDelayMinutes}-${CONFIG.maxSendDelayMinutes}m)`,
+    `Starting notification loop (working hours ${CONFIG.workingHoursStart}-${CONFIG.workingHoursEnd}, delay ${CONFIG.minSendDelayMinutes}-${CONFIG.maxSendDelayMinutes}m). First check in ${Math.round(initialDelayMs / 1000)}s.`,
   );
-  scheduleNextLoopTick(2000);
+  scheduleNextLoopTick(initialDelayMs);
 }
 
 function startExpressDriver() {
@@ -773,7 +834,7 @@ function startExpressDriver() {
         number,
         text,
         instanceName = CONFIG.defaultInstanceName,
-        notification_id = null,
+        notifications_id = null,
         notifications_persons_id = null,
       } = req.body || {};
 
@@ -794,13 +855,20 @@ function startExpressDriver() {
 
       let evoResult = null;
       try {
+        const check = await isNumberOnWhatsApp(number, instanceName);
+        if (!check.exists) {
+          const err = new Error(`Number ${number} is not registered on WhatsApp`);
+          err.status = 400;
+          throw err;
+        }
+
         evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
           params: [instanceName],
-          body: { number, text },
+          body: { number: check.cleanedNumber, text },
         });
       } catch (sendErr) {
         await reportNotificationStatusToApp({
-          notification_id,
+          notifications_id,
           notifications_persons_id,
           status: 'failed',
           error: sendErr.message,
@@ -812,7 +880,7 @@ function startExpressDriver() {
       const updatedQuota = getQuotaStatus();
 
       await reportNotificationStatusToApp({
-        notification_id,
+        notifications_id,
         notifications_persons_id,
         status: 'sent',
       });
