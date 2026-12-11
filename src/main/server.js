@@ -89,15 +89,24 @@ const TRACKED_ENV_KEYS = Object.freeze([
   'POLL_INTERVAL_MINUTES',
 ]);
 
+const AUDIT_EVENT_TYPES = Object.freeze({
+  SERVER: 'server',
+  NOTIFICATION_SEND: 'notification_send',
+});
+
+const AUDIT_STATUS = Object.freeze({
+  STARTED: 'started',
+  STOPPED: 'stopped',
+  CRASHED: 'crashed',
+  SENT: 'sent',
+  FAILED: 'failed',
+});
+
 const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
 
 const EVO_COMMAND = Object.freeze({
   cmd: process.execPath,
   args: [],
-  // cmd: process.env.EVO_SPAWN_CMD || (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
-  // args: process.env.EVO_SPAWN_ARGS
-  //   ? JSON.parse(process.env.EVO_SPAWN_ARGS)
-  //   : ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
 });
 
 const EVO_ENDPOINTS = Object.freeze({
@@ -151,12 +160,26 @@ let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
 let loopTimer = null;
 let currentSenderPhone = 'unknown';
+let isInstanceReady = false;
+let isRecoveringInstance = false;
 
 /**
  * @param {string} message
  */
 function log(message) {
   console.log(`[ParentServer ${new Date().toISOString()}] ${message}`);
+}
+
+/**
+ * Safely write an audit entry without allowing DB errors to throw inside catch/exit paths.
+ * @param {Record<string, any>} entry
+ */
+function safeSaveAuditLog(entry) {
+  try {
+    saveAuditLog(entry);
+  } catch (err) {
+    log(`Audit log write error: ${(err && err.message) || err}`);
+  }
 }
 
 function getQuotaStatus() {
@@ -231,23 +254,6 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
     shell: false,
   });
 
-  // const usesCmdScript = process.platform === 'win32' && String(commandSpec.cmd).toLowerCase().endsWith('.cmd');
-
-  // log(
-  //   `Starting Evolution API on ${CONFIG.evoHost}:${CONFIG.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
-  // );
-
-  // evoChild = spawn(commandSpec.cmd, commandSpec.args, {
-  //   cwd: process.cwd(),
-  //   stdio: ['inherit', 'pipe', 'pipe'],
-  //   env: {
-  //     ...process.env,
-  //     SERVER_PORT: String(CONFIG.evoPort),
-  //   },
-  //   windowsHide: true,
-  //   shell: usesCmdScript,
-  // });
-
   if (evoChild.stdout) {
     evoChild.stdout.on('data', (chunk) => {
       process.stdout.write(`[EvoAPI] ${chunk.toString()}`);
@@ -287,7 +293,6 @@ async function callEvoEndpoint(endpointDef, options = {}) {
   }
 
   const url = `${EVO_BASE_URL}${route}`;
-  // log(`Calling Evolution API: ${endpointDef.method} ${route}`);
 
   const response = await fetch(url, {
     method: endpointDef.method,
@@ -340,7 +345,25 @@ function normalizeInstanceList(raw) {
 }
 
 function getConnectionState(payload) {
-  return payload?.instance?.state;
+  return payload?.instance?.state || payload?.state || null;
+}
+
+function isConnectedState(state) {
+  const normalized = String(state || '').toLowerCase();
+  return normalized === 'open' || normalized === 'connected';
+}
+
+function isLoggedOutOrDisconnectedState(state) {
+  const normalized = String(state || '').toLowerCase();
+  return (
+    normalized === 'close' ||
+    normalized === 'closed' ||
+    normalized === 'logout' ||
+    normalized === 'loggedout' ||
+    normalized === 'logged_out' ||
+    normalized === 'disconnected' ||
+    normalized === 'unpaired'
+  );
 }
 
 /**
@@ -407,9 +430,70 @@ async function isNumberOnWhatsApp(rawNumber, instanceName = CONFIG.defaultInstan
  */
 function promptQrScanInShell(instanceName, isRescan) {
   if (isRescan) {
-    log(`Instance "${instanceName}" is not ready. Please rescan the QR code printed above in WhatsApp.`);
+    log(
+      `Instance "${instanceName}" is logged out / not connected. Please scan the QR code printed above in WhatsApp to continue.`,
+    );
   } else {
     log(`Instance "${instanceName}" created. Please scan the QR code printed above in WhatsApp.`);
+  }
+}
+
+/**
+ * Request a fresh QR code for an existing or logged-out instance so the user can scan and resume.
+ * @param {string} [instanceName]
+ * @param {string} [reason]
+ */
+async function requestQrReconnection(instanceName = CONFIG.defaultInstanceName, reason = 'logout') {
+  if (shuttingDown || isRecoveringInstance) return false;
+  isRecoveringInstance = true;
+  isInstanceReady = false;
+  currentSenderPhone = 'unknown';
+
+  const startedAt = new Date().toISOString();
+  log(`Instance "${instanceName}" entered "${reason}" state. Requesting fresh QR code for rescan...`);
+
+  try {
+    await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECT, {
+      params: [instanceName],
+    });
+    promptQrScanInShell(instanceName, true);
+    return true;
+  } catch (connectErr) {
+    log(`Connect request for "${instanceName}" failed (${connectErr.message}). Recreating instance for QR scan...`);
+
+    try {
+      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.DELETE, {
+        params: [instanceName],
+      });
+    } catch {
+      // Ignore if instance was already removed on logout
+    }
+
+    try {
+      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CREATE, {
+        body: {
+          instanceName,
+          qrcode: true,
+          integration: 'WHATSAPP-BAILEYS',
+        },
+      });
+      promptQrScanInShell(instanceName, true);
+      return true;
+    } catch (createErr) {
+      log(`Failed to recreate instance "${instanceName}" for QR rescan: ${createErr.message}`);
+      safeSaveAuditLog({
+        event_type: AUDIT_EVENT_TYPES.SERVER,
+        event_id: instanceName,
+        status: AUDIT_STATUS.FAILED,
+        start_time: startedAt,
+        end_time: new Date().toISOString(),
+        request_payload: { action: 'qr_reconnection', instanceName, reason },
+        response_payload: { error: createErr.message, connectError: connectErr.message },
+      });
+      return false;
+    }
+  } finally {
+    isRecoveringInstance = false;
   }
 }
 
@@ -455,6 +539,7 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
   const matchingEntry = list.find((entry) => entry?.name === instanceName) || null;
 
   if (!matchingEntry) {
+    isInstanceReady = false;
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
     await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CREATE, {
       body: {
@@ -489,27 +574,24 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
 
   const state = getConnectionState(statePayload) || matchingEntry.connectionStatus;
 
-  if (state === 'open' || state === 'connected') {
+  if (isConnectedState(state)) {
+    isInstanceReady = true;
     log(`Instance "${activeName}" with number ${currentSenderPhone} has started and is ready.`);
     return;
   }
 
-  try {
-    await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECT, {
-      params: [activeName],
-    });
-  } catch (err) {
-    log(`Connect note for "${activeName}": ${err.message}`);
-  }
-
-  promptQrScanInShell(activeName, true);
+  isInstanceReady = false;
+  await requestQrReconnection(activeName, state || 'not_connected');
 }
 
 /**
  * Check current phoneNumber and connectionState from Evolution API.
+ * Automatically triggers QR reconnection when logged out and marks ready when reconnected.
  * @param {string} [instanceName]
+ * @param {{ autoRecover?: boolean }} [options]
  */
-async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
+async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, options = {}) {
+  const { autoRecover = true } = options;
   let connectionState = 'error';
 
   try {
@@ -518,18 +600,44 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
     });
     const list = normalizeInstanceList(rawInstances);
     const matching = list.find((entry) => entry?.name === instanceName) || null;
-    if (matching) {
-      const phone = extractSenderPhone(matching);
-      if (phone !== 'unknown') {
-        currentSenderPhone = phone;
+
+    if (!matching) {
+      currentSenderPhone = 'unknown';
+      connectionState = 'logout';
+      isInstanceReady = false;
+      if (autoRecover) {
+        await requestQrReconnection(instanceName, 'instance_missing');
       }
+      return {
+        phoneNumber: currentSenderPhone,
+        connectionState,
+      };
     }
 
+    const phone = extractSenderPhone(matching);
     const statePayload = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECTION_STATE, {
       params: [instanceName],
       timeoutMs: 5000,
     });
     connectionState = getConnectionState(statePayload) || matching?.connectionStatus || 'unknown';
+
+    if (isConnectedState(connectionState)) {
+      if (phone !== 'unknown') {
+        currentSenderPhone = phone;
+      }
+      if (!isInstanceReady) {
+        log(`Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Resuming normal operation.`);
+      }
+      isInstanceReady = true;
+    } else if (isLoggedOutOrDisconnectedState(connectionState)) {
+      isInstanceReady = false;
+      currentSenderPhone = 'unknown';
+      if (autoRecover) {
+        await requestQrReconnection(instanceName, connectionState);
+      }
+    } else {
+      isInstanceReady = false;
+    }
   } catch {
     connectionState = 'error';
   }
@@ -562,7 +670,7 @@ async function postToApp(url, payload, timeoutMs = 10000) {
  * Push phoneNumber and connectionState to the app health webhook.
  */
 async function pushHealthToApp() {
-  const health = await getInstanceHealth(CONFIG.defaultInstanceName);
+  const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: true });
   if (!CONFIG.appHealthUrl) return health;
 
   try {
@@ -733,6 +841,15 @@ async function runNotificationPullCycle() {
       return;
     }
 
+    const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: true });
+    if (!isConnectedState(health.connectionState)) {
+      log(
+        `WhatsApp instance "${CONFIG.defaultInstanceName}" state is "${health.connectionState}". Pausing sends until QR scan completes; checking again in ${CONFIG.pollIntervalMinutes}m.`,
+      );
+      scheduleNextLoopTick(idleWaitMs);
+      return;
+    }
+
     const notification = await requestSingleNotificationFromApp();
     if (!notification) {
       log(`No pending notification returned. Checking again in ${CONFIG.pollIntervalMinutes}m.`);
@@ -871,7 +988,7 @@ function startExpressDriver() {
 
   // Health API: returns phoneNumber and connectionState
   app.get('/api/driver/health', async (_req, res) => {
-    const health = await getInstanceHealth(CONFIG.defaultInstanceName);
+    const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: false });
     return res.status(200).json({
       success: true,
       ...health,
@@ -942,10 +1059,10 @@ function recordCrashAndExit(err, exitCode = 1, extraRequest = {}) {
 
   clearTimersAndChild();
 
-  saveAuditLog({
-    event_type: 'server',
+  safeSaveAuditLog({
+    event_type: AUDIT_EVENT_TYPES.SERVER,
     event_id: null,
-    status: 'crashed',
+    status: AUDIT_STATUS.CRASHED,
     start_time: serverStartTime,
     end_time: new Date().toISOString(),
     request_payload: {
@@ -975,10 +1092,10 @@ function cleanupAndExit(code = 0) {
   clearTimersAndChild();
 
   if (!crashRecorded) {
-    saveAuditLog({
-      event_type: 'server',
+    safeSaveAuditLog({
+      event_type: AUDIT_EVENT_TYPES.SERVER,
       event_id: null,
-      status: 'stopped',
+      status: AUDIT_STATUS.STOPPED,
       start_time: serverStartTime,
       end_time: new Date().toISOString(),
       request_payload: {
@@ -1013,10 +1130,10 @@ process.on('unhandledRejection', (reason) =>
       onLog: log,
     });
 
-    saveAuditLog({
-      event_type: 'server',
+    safeSaveAuditLog({
+      event_type: AUDIT_EVENT_TYPES.SERVER,
       event_id: null,
-      status: 'started',
+      status: AUDIT_STATUS.STARTED,
       start_time: serverStartTime,
       end_time: null,
       request_payload: {
@@ -1043,6 +1160,8 @@ process.on('unhandledRejection', (reason) =>
 
 module.exports = {
   CONFIG,
+  AUDIT_EVENT_TYPES,
+  AUDIT_STATUS,
   EVO_COMMAND,
   EVO_ENDPOINTS,
   startEvolutionApiProcess,
