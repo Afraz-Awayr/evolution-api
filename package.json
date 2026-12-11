@@ -4,9 +4,12 @@
   "description": "Rest api for communication with WhatsApp",
   "main": "./dist/main.js",
   "type": "commonjs",
-  "bin": "dist/main.js",
-  "pkg": {
+  "bin": "./src/main/server.js",
+"pkg": {
   "assets": [
+    "./dist/main.js",
+    "./dist/translations/**/*",
+    "./src/main/db/sqlite.js",
     "node_modules/@jimp/plugin-print/**/*",
     "node_modules/@jimp/**/*",
     "node_modules/jimp/**/*",
@@ -48,7 +51,7 @@
     "whatsapp-api",
     "whatsapp-web",
     "whatsapp",
-    "whatsapp-chat",
+    "whatsapp-chat",  
     "whatsapp-group",
     "automation",
     "multi-device",

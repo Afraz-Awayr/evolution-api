@@ -1,3 +1,9 @@
+if (process.env.EVO_INTERNAL_MODE === '1') {
+  process.env.SERVER_PORT = String(process.env.EVO_PORT || 4545);
+  require('../../dist/main.js');
+  return;
+}
+
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -86,10 +92,12 @@ const TRACKED_ENV_KEYS = Object.freeze([
 const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
 
 const EVO_COMMAND = Object.freeze({
-  cmd: process.env.EVO_SPAWN_CMD || (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
-  args: process.env.EVO_SPAWN_ARGS
-    ? JSON.parse(process.env.EVO_SPAWN_ARGS)
-    : ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
+  cmd: process.execPath,
+  args: [],
+  // cmd: process.env.EVO_SPAWN_CMD || (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
+  // args: process.env.EVO_SPAWN_ARGS
+  //   ? JSON.parse(process.env.EVO_SPAWN_ARGS)
+  //   : ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
 });
 
 const EVO_ENDPOINTS = Object.freeze({
@@ -204,22 +212,41 @@ function timingSafeEquals(a, b) {
 }
 
 function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
-  const usesCmdScript = process.platform === 'win32' && String(commandSpec.cmd).toLowerCase().endsWith('.cmd');
-
   log(
     `Starting Evolution API on ${CONFIG.evoHost}:${CONFIG.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
   );
+
+  const childEnv = { ...process.env };
+  delete childEnv.PKG_EXECPATH;
 
   evoChild = spawn(commandSpec.cmd, commandSpec.args, {
     cwd: process.cwd(),
     stdio: ['inherit', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      ...childEnv,
+      EVO_INTERNAL_MODE: '1',
       SERVER_PORT: String(CONFIG.evoPort),
     },
     windowsHide: true,
-    shell: usesCmdScript,
+    shell: false,
   });
+
+  // const usesCmdScript = process.platform === 'win32' && String(commandSpec.cmd).toLowerCase().endsWith('.cmd');
+
+  // log(
+  //   `Starting Evolution API on ${CONFIG.evoHost}:${CONFIG.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
+  // );
+
+  // evoChild = spawn(commandSpec.cmd, commandSpec.args, {
+  //   cwd: process.cwd(),
+  //   stdio: ['inherit', 'pipe', 'pipe'],
+  //   env: {
+  //     ...process.env,
+  //     SERVER_PORT: String(CONFIG.evoPort),
+  //   },
+  //   windowsHide: true,
+  //   shell: usesCmdScript,
+  // });
 
   if (evoChild.stdout) {
     evoChild.stdout.on('data', (chunk) => {

@@ -3,7 +3,7 @@ import { cpSync } from 'node:fs';
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src'],
+  entry: ['src/**/*', '!src/main/**'],
   outDir: 'dist',
   splitting: false,
   sourcemap: true,
@@ -18,3 +18,4 @@ export default defineConfig({
     '.yml': 'file',
   },
 });
+  
