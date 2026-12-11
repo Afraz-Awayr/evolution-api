@@ -159,6 +159,7 @@ const serverStartTime = new Date().toISOString();
 let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
 let loopTimer = null;
+let quotaExhaustedStoppedLoop = false;
 let currentSenderPhone = 'unknown';
 let isInstanceReady = false;
 let isRecoveringInstance = false;
@@ -668,9 +669,20 @@ async function postToApp(url, payload, timeoutMs = 10000) {
 
 /**
  * Push phoneNumber and connectionState to the app health webhook.
+ * Also re-enables the notification loop if daily quota is no longer exhausted (new day or quota raised).
  */
 async function pushHealthToApp() {
   const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: true });
+
+  if (!shuttingDown && quotaExhaustedStoppedLoop && CONFIG.appNotificationUrl) {
+    const quota = getQuotaStatus();
+    if (quota.sentCount < quota.dailyQuota) {
+      log(`Quota available again (${quota.sentCount}/${quota.dailyQuota}). Restarting notification loop...`);
+      quotaExhaustedStoppedLoop = false;
+      startNotificationLoop();
+    }
+  }
+
   if (!CONFIG.appHealthUrl) return health;
 
   try {
@@ -807,15 +819,29 @@ async function recordFailedNotification({
  * @param {number} ms
  */
 function scheduleNextLoopTick(ms) {
-  if (shuttingDown) return;
+  if (shuttingDown || quotaExhaustedStoppedLoop) return;
   if (loopTimer) clearTimeout(loopTimer);
   loopTimer = setTimeout(() => {
     runNotificationPullCycle();
   }, ms);
 }
 
+/**
+ * Stop notification loop and any pending send/poll delays while keeping health checks active.
+ */
+function stopNotificationLoopForQuota(quota) {
+  if (loopTimer) {
+    clearTimeout(loopTimer);
+    loopTimer = null;
+  }
+  quotaExhaustedStoppedLoop = true;
+  log(
+    `Daily quota reached (${quota.sentCount}/${quota.dailyQuota}). Stopping notification loop & delays; health checks remain active.`,
+  );
+}
+
 async function runNotificationPullCycle() {
-  if (shuttingDown) return;
+  if (shuttingDown || quotaExhaustedStoppedLoop) return;
 
   const idleWaitMs = minutesToMs(CONFIG.pollIntervalMinutes);
   const nextSendDelayMs = getSendDelayMs();
@@ -828,8 +854,7 @@ async function runNotificationPullCycle() {
 
     const quota = getQuotaStatus();
     if (quota.sentCount >= quota.dailyQuota) {
-      log(`Daily quota reached (${quota.sentCount}/${quota.dailyQuota}). Waiting ${CONFIG.pollIntervalMinutes}m.`);
-      scheduleNextLoopTick(idleWaitMs);
+      stopNotificationLoopForQuota(quota);
       return;
     }
 
@@ -932,6 +957,11 @@ async function runNotificationPullCycle() {
           notifications_persons_id: notification.notifications_persons_id,
           status: 'sent',
         });
+
+        if (afterQuota.sentCount >= afterQuota.dailyQuota) {
+          stopNotificationLoopForQuota(afterQuota);
+          return;
+        }
       }
     } catch (sendErr) {
       log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
@@ -947,6 +977,7 @@ async function runNotificationPullCycle() {
       });
     }
 
+    if (quotaExhaustedStoppedLoop) return;
     log(`Waiting ${Math.round(nextSendDelayMs / 1000)}s before next send window...`);
     scheduleNextLoopTick(nextSendDelayMs);
   } catch (err) {
@@ -960,6 +991,12 @@ function startNotificationLoop() {
     log('APP_NOTIFICATION_URL not set; automatic notification pull loop is disabled.');
     return;
   }
+  const quota = getQuotaStatus();
+  if (quota.sentCount >= quota.dailyQuota) {
+    stopNotificationLoopForQuota(quota);
+    return;
+  }
+  quotaExhaustedStoppedLoop = false;
   const initialDelayMs = getSendDelayMs();
   log(
     `Starting notification loop (working hours ${CONFIG.workingHoursStart}-${CONFIG.workingHoursEnd}, delay ${CONFIG.minSendDelayMinutes}-${CONFIG.maxSendDelayMinutes}m). First check in ${Math.round(initialDelayMs / 1000)}s.`,
