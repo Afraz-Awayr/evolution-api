@@ -19,6 +19,21 @@ function getTodayDateString(dateObj = new Date()) {
 }
 
 /**
+ * Serialize objects as JSON or preserve strings/null cleanly for TEXT columns.
+ * @param {any} value
+ * @returns {string | null}
+ */
+function serializePayload(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
  * @param {{ dbPath: string, trackedEnvKeys: readonly string[], onLog?: (msg: string) => void }} options
  */
 function initSqliteDatabase({ dbPath, trackedEnvKeys = [], onLog }) {
@@ -59,6 +74,22 @@ function initSqliteDatabase({ dbPath, trackedEnvKeys = [], onLog }) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      date TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      event_id TEXT,
+      status TEXT NOT NULL,
+      start_time TEXT,
+      end_time TEXT,
+      request_payload TEXT,
+      response_payload TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_date_event
+      ON audit_logs (date, event_type, event_id);
   `);
 
   recordStartupEnvLogs(trackedEnvKeys);
@@ -198,6 +229,89 @@ function saveNotificationLog({
 }
 
 /**
+ * Write an audit record for server events, number verification, or notification sends.
+ * @param {{
+ *   event_type: string,
+ *   event_id?: any,
+ *   status: string,
+ *   start_time?: string | null,
+ *   end_time?: string | null,
+ *   request_payload?: any,
+ *   response_payload?: any
+ * }} entry
+ */
+function saveAuditLog({
+  event_type,
+  event_id = null,
+  status,
+  start_time = null,
+  end_time = null,
+  request_payload = null,
+  response_payload = null,
+}) {
+  if (!db) return;
+  const now = new Date();
+  const date = getTodayDateString(now);
+  const nowIso = now.toISOString();
+
+  try {
+    db.prepare(
+      `
+      INSERT INTO audit_logs (
+        date,
+        event_type,
+        event_id,
+        status,
+        start_time,
+        end_time,
+        request_payload,
+        response_payload,
+        created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    ).run(
+      date,
+      String(event_type),
+      event_id !== null && event_id !== undefined ? String(event_id) : null,
+      String(status),
+      start_time ? String(start_time) : null,
+      end_time ? String(end_time) : null,
+      serializePayload(request_payload),
+      serializePayload(response_payload),
+      nowIso,
+    );
+  } catch (err) {
+    logFn(`Failed to save audit log to SQLite: ${err.message}`);
+  }
+}
+
+/**
+ * Fetch prior failed audit entries for a given event_id.
+ * @param {any} eventId
+ * @param {number} [limit]
+ */
+function getPreviousFailedAudits(eventId, limit = 10) {
+  if (!db || eventId === null || eventId === undefined) return [];
+  try {
+    return db
+      .prepare(
+        `
+        SELECT id, date, event_type, status, start_time, end_time, request_payload, response_payload, created_at
+        FROM audit_logs
+        WHERE event_id = ? AND status = 'failed'
+        ORDER BY id DESC
+        LIMIT ?
+      `,
+      )
+      .all(String(eventId), limit);
+  } catch (err) {
+    logFn(`Failed to query previous failed audit logs: ${err.message}`);
+    return [];
+  }
+}
+
+/**
  * @param {string} [dateKey]
  */
 function getEnvChangeReportByDate(dateKey = getTodayDateString()) {
@@ -235,6 +349,8 @@ module.exports = {
   initSqliteDatabase,
   getQuotaStatus,
   saveNotificationLog,
+  saveAuditLog,
+  getPreviousFailedAudits,
   getEnvChangeReportByDate,
   closeSqliteDatabase,
 };

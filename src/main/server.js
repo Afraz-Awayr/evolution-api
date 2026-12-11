@@ -9,6 +9,8 @@ const {
   initSqliteDatabase,
   getQuotaStatus: getDbQuotaStatus,
   saveNotificationLog,
+  saveAuditLog,
+  getPreviousFailedAudits,
   getEnvChangeReportByDate,
   closeSqliteDatabase,
 } = require('./db/sqlite');
@@ -154,6 +156,8 @@ const EVO_ENDPOINTS = Object.freeze({
 /** @type {import('node:child_process').ChildProcess | null} */
 let evoChild = null;
 let shuttingDown = false;
+let crashRecorded = false;
+const serverStartTime = new Date().toISOString();
 /** @type {NodeJS.Timeout | null} */
 let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
@@ -252,7 +256,11 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMANDS.CUSTOM) {
   evoChild.on('exit', (code, signal) => {
     log(`Evolution API process exited (code=${code}, signal=${signal})`);
     if (!shuttingDown) {
-      cleanupAndExit(code || 1);
+      recordCrashAndExit(
+        new Error(`Evolution API process exited unexpectedly (code=${code}, signal=${signal})`),
+        code || 1,
+        { source: 'evoChild', code, signal },
+      );
     }
   });
 }
@@ -727,11 +735,23 @@ async function runNotificationPullCycle() {
     log(`Notification received for ${notification.number}. Checking WhatsApp & sending immediately...`);
 
     const activeQuota = getQuotaStatus();
+    const startTime = new Date().toISOString();
+    const requestPayload = {
+      source: 'pull_loop',
+      instanceName: CONFIG.defaultInstanceName,
+      sender_phone_number: currentSenderPhone,
+      recipient_phone_number: notification.number,
+      notifications_id: notification.notifications_id,
+      notifications_persons_id: notification.notifications_persons_id,
+      text: notification.text,
+    };
 
     try {
       const check = await isNumberOnWhatsApp(notification.number, CONFIG.defaultInstanceName);
       if (!check.exists) {
         const reason = `Number ${notification.number} is not registered on WhatsApp`;
+        const endTime = new Date().toISOString();
+        const previousFailures = getPreviousFailedAudits(notification.notifications_id);
         log(reason);
 
         saveNotificationLog({
@@ -745,6 +765,20 @@ async function runNotificationPullCycle() {
           quotaLeft: activeQuota.remaining,
         });
 
+        saveAuditLog({
+          event_type: 'notification_send',
+          event_id: notification.notifications_id,
+          status: 'failed',
+          start_time: startTime,
+          end_time: endTime,
+          request_payload: requestPayload,
+          response_payload: {
+            error: reason,
+            whatsappCheck: check,
+            previousFailures,
+          },
+        });
+
         await reportNotificationStatusToApp({
           notifications_id: notification.notifications_id,
           notifications_persons_id: notification.notifications_persons_id,
@@ -752,7 +786,7 @@ async function runNotificationPullCycle() {
           error: reason,
         });
       } else {
-        await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
+        const evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
           params: [CONFIG.defaultInstanceName],
           body: {
             number: check.cleanedNumber,
@@ -760,6 +794,7 @@ async function runNotificationPullCycle() {
           },
         });
 
+        const endTime = new Date().toISOString();
         const quotaLeftAfterSend = Math.max(0, activeQuota.remaining - 1);
 
         saveNotificationLog({
@@ -772,6 +807,22 @@ async function runNotificationPullCycle() {
           quotaLeft: quotaLeftAfterSend,
         });
 
+        saveAuditLog({
+          event_type: 'notification_send',
+          event_id: notification.notifications_id,
+          status: 'sent',
+          start_time: startTime,
+          end_time: endTime,
+          request_payload: {
+            ...requestPayload,
+            recipient_phone_number: check.cleanedNumber,
+          },
+          response_payload: {
+            evoResult,
+            quotaAfterSend: getQuotaStatus(),
+          },
+        });
+
         const afterQuota = getQuotaStatus();
         log(`Sent notification to ${check.cleanedNumber}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
 
@@ -782,6 +833,8 @@ async function runNotificationPullCycle() {
         });
       }
     } catch (sendErr) {
+      const endTime = new Date().toISOString();
+      const previousFailures = getPreviousFailedAudits(notification.notifications_id);
       log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
 
       saveNotificationLog({
@@ -793,6 +846,20 @@ async function runNotificationPullCycle() {
         error: sendErr.message,
         dailyQuota: activeQuota.dailyQuota,
         quotaLeft: activeQuota.remaining,
+      });
+
+      saveAuditLog({
+        event_type: 'notification_send',
+        event_id: notification.notifications_id,
+        status: 'failed',
+        start_time: startTime,
+        end_time: endTime,
+        request_payload: requestPayload,
+        response_payload: {
+          error: sendErr.message,
+          details: sendErr.details ?? null,
+          previousFailures,
+        },
       });
 
       await reportNotificationStatusToApp({
@@ -874,21 +941,44 @@ function startExpressDriver() {
 
   // Business endpoint: enforces daily quota from env, calls internal Evolution API & notifies app
   app.post('/api/driver/send-text', async (req, res, next) => {
-    try {
-      const {
-        number,
-        text,
-        instanceName = CONFIG.defaultInstanceName,
-        notifications_id = null,
-        notifications_persons_id = null,
-      } = req.body || {};
+    const startTime = new Date().toISOString();
+    const {
+      number,
+      text,
+      instanceName = CONFIG.defaultInstanceName,
+      notifications_id = null,
+      notifications_persons_id = null,
+    } = req.body || {};
 
+    try {
       if (!number || !text) {
         return res.status(400).json({ error: 'number and text are required' });
       }
 
       const quota = getQuotaStatus();
       if (quota.sentCount >= quota.dailyQuota) {
+        saveAuditLog({
+          event_type: 'notification_send',
+          event_id: notifications_id,
+          status: 'failed',
+          start_time: startTime,
+          end_time: new Date().toISOString(),
+          request_payload: {
+            source: 'api_send_text',
+            instanceName,
+            sender_phone_number: currentSenderPhone,
+            recipient_phone_number: number,
+            notifications_id,
+            notifications_persons_id,
+            text,
+          },
+          response_payload: {
+            error: 'Daily message sending quota reached',
+            quota,
+            previousFailures: getPreviousFailedAudits(notifications_id),
+          },
+        });
+
         return res.status(429).json({
           success: false,
           error: 'Daily message sending quota reached',
@@ -899,8 +989,10 @@ function startExpressDriver() {
       }
 
       let evoResult = null;
+      let cleanedNumber = sanitizePhoneNumber(number);
       try {
         const check = await isNumberOnWhatsApp(number, instanceName);
+        cleanedNumber = check.cleanedNumber || cleanedNumber;
         if (!check.exists) {
           const err = new Error(`Number ${number} is not registered on WhatsApp`);
           err.status = 400;
@@ -912,6 +1004,9 @@ function startExpressDriver() {
           body: { number: check.cleanedNumber, text },
         });
       } catch (sendErr) {
+        const endTime = new Date().toISOString();
+        const previousFailures = getPreviousFailedAudits(notifications_id);
+
         saveNotificationLog({
           notifications_id,
           notifications_persons_id,
@@ -923,6 +1018,28 @@ function startExpressDriver() {
           quotaLeft: quota.remaining,
         });
 
+        saveAuditLog({
+          event_type: 'notification_send',
+          event_id: notifications_id,
+          status: 'failed',
+          start_time: startTime,
+          end_time: endTime,
+          request_payload: {
+            source: 'api_send_text',
+            instanceName,
+            sender_phone_number: currentSenderPhone,
+            recipient_phone_number: cleanedNumber || number,
+            notifications_id,
+            notifications_persons_id,
+            text,
+          },
+          response_payload: {
+            error: sendErr.message,
+            details: sendErr.details ?? null,
+            previousFailures,
+          },
+        });
+
         await reportNotificationStatusToApp({
           notifications_id,
           notifications_persons_id,
@@ -932,19 +1049,41 @@ function startExpressDriver() {
         throw sendErr;
       }
 
+      const endTime = new Date().toISOString();
       const quotaLeftAfterSend = Math.max(0, quota.remaining - 1);
 
       saveNotificationLog({
         notifications_id,
         notifications_persons_id,
         sender_phone_number: currentSenderPhone,
-        recipient_phone_number: number,
+        recipient_phone_number: cleanedNumber || number,
         status: 'sent',
         dailyQuota: quota.dailyQuota,
         quotaLeft: quotaLeftAfterSend,
       });
 
       const updatedQuota = getQuotaStatus();
+
+      saveAuditLog({
+        event_type: 'notification_send',
+        event_id: notifications_id,
+        status: 'sent',
+        start_time: startTime,
+        end_time: endTime,
+        request_payload: {
+          source: 'api_send_text',
+          instanceName,
+          sender_phone_number: currentSenderPhone,
+          recipient_phone_number: cleanedNumber || number,
+          notifications_id,
+          notifications_persons_id,
+          text,
+        },
+        response_payload: {
+          evoResult,
+          quota: updatedQuota,
+        },
+      });
 
       await reportNotificationStatusToApp({
         notifications_id,
@@ -977,28 +1116,97 @@ function startExpressDriver() {
   });
 }
 
-/**
- * @param {number} [code]
- */
-function cleanupAndExit(code = 0) {
-  if (shuttingDown && code === 0) return;
-  shuttingDown = true;
-
+function clearTimersAndChild() {
   if (healthTimer) clearInterval(healthTimer);
   if (loopTimer) clearTimeout(loopTimer);
+  healthTimer = null;
+  loopTimer = null;
 
   if (evoChild && !evoChild.killed) {
     log('Terminating Evolution API child process...');
     evoChild.kill('SIGTERM');
   }
+}
+
+/**
+ * Record a crash in audit_logs before closing SQLite and exiting.
+ * @param {Error | any} err
+ * @param {number} [exitCode]
+ * @param {Record<string, any>} [extraRequest]
+ */
+function recordCrashAndExit(err, exitCode = 1, extraRequest = {}) {
+  if (crashRecorded) return;
+  crashRecorded = true;
+  shuttingDown = true;
+
+  const message = (err && err.message) || String(err);
+  const stack = err && err.stack ? err.stack : null;
+  log(`Server crash detected: ${message}`);
+
+  clearTimersAndChild();
+
+  saveAuditLog({
+    event_type: 'server',
+    event_id: null,
+    status: 'crashed',
+    start_time: serverStartTime,
+    end_time: new Date().toISOString(),
+    request_payload: {
+      pid: process.pid,
+      driverPort: CONFIG.driverPort,
+      defaultInstanceName: CONFIG.defaultInstanceName,
+      ...extraRequest,
+    },
+    response_payload: {
+      error: message,
+      stack,
+    },
+  });
 
   closeSqliteDatabase();
+  setTimeout(() => process.exit(exitCode), 300);
+}
 
+/**
+ * Graceful stop handler.
+ * @param {number} [code]
+ */
+function cleanupAndExit(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  clearTimersAndChild();
+
+  if (!crashRecorded) {
+    saveAuditLog({
+      event_type: 'server',
+      event_id: null,
+      status: 'stopped',
+      start_time: serverStartTime,
+      end_time: new Date().toISOString(),
+      request_payload: {
+        pid: process.pid,
+        driverPort: CONFIG.driverPort,
+        exitCode: code,
+      },
+      response_payload: {
+        cleanShutdown: true,
+      },
+    });
+  }
+
+  closeSqliteDatabase();
   setTimeout(() => process.exit(code), 300);
 }
 
 process.on('SIGINT', () => cleanupAndExit(0));
 process.on('SIGTERM', () => cleanupAndExit(0));
+process.on('uncaughtException', (err) => recordCrashAndExit(err, 1, { trigger: 'uncaughtException' }));
+process.on('unhandledRejection', (reason) =>
+  recordCrashAndExit(reason instanceof Error ? reason : new Error(String(reason)), 1, {
+    trigger: 'unhandledRejection',
+  }),
+);
 
 (async () => {
   try {
@@ -1007,6 +1215,23 @@ process.on('SIGTERM', () => cleanupAndExit(0));
       trackedEnvKeys: TRACKED_ENV_KEYS,
       onLog: log,
     });
+
+    saveAuditLog({
+      event_type: 'server',
+      event_id: null,
+      status: 'started',
+      start_time: serverStartTime,
+      end_time: null,
+      request_payload: {
+        pid: process.pid,
+        driverPort: CONFIG.driverPort,
+        evoHost: CONFIG.evoHost,
+        evoPort: CONFIG.evoPort,
+        defaultInstanceName: CONFIG.defaultInstanceName,
+      },
+      response_payload: null,
+    });
+
     startEvolutionApiProcess(EVO_COMMANDS.CUSTOM);
     await waitForEvolutionApi();
     await bootstrapWhatsAppInstance(CONFIG.defaultInstanceName);
@@ -1015,7 +1240,7 @@ process.on('SIGTERM', () => cleanupAndExit(0));
     startNotificationLoop();
   } catch (err) {
     log(`Fatal startup error: ${(err && err.message) || err}`);
-    cleanupAndExit(1);
+    recordCrashAndExit(err, 1, { trigger: 'startup' });
   }
 })();
 
