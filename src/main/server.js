@@ -85,25 +85,13 @@ const TRACKED_ENV_KEYS = Object.freeze([
 
 const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
 
-// Centralized spawn commands for starting Evolution API
-const EVO_COMMANDS = Object.freeze({
-  DEV_TSX: {
-    cmd: process.platform === 'win32' ? 'npx.cmd' : 'npx',
-    args: ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
-  },
-  PROD_NODE: {
-    cmd: 'node',
-    args: [path.resolve(process.cwd(), 'dist/main.js')],
-  },
-  CUSTOM: {
-    cmd: process.env.EVO_SPAWN_CMD || (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
-    args: process.env.EVO_SPAWN_ARGS
-      ? JSON.parse(process.env.EVO_SPAWN_ARGS)
-      : ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
-  },
+const EVO_COMMAND = Object.freeze({
+  cmd: process.env.EVO_SPAWN_CMD || (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
+  args: process.env.EVO_SPAWN_ARGS
+    ? JSON.parse(process.env.EVO_SPAWN_ARGS)
+    : ['tsx', path.resolve(process.cwd(), 'src/main.ts')],
 });
 
-// Centralized Evolution API v2 endpoint definitions
 const EVO_ENDPOINTS = Object.freeze({
   INSTANCE: Object.freeze({
     FETCH_ALL: {
@@ -122,10 +110,6 @@ const EVO_ENDPOINTS = Object.freeze({
       method: 'GET',
       path: (instanceName) => `/instance/connectionState/${encodeURIComponent(instanceName)}`,
     },
-    RESTART: {
-      method: 'POST',
-      path: (instanceName) => `/instance/restart/${encodeURIComponent(instanceName)}`,
-    },
     LOGOUT: {
       method: 'DELETE',
       path: (instanceName) => `/instance/logout/${encodeURIComponent(instanceName)}`,
@@ -139,10 +123,6 @@ const EVO_ENDPOINTS = Object.freeze({
     SEND_TEXT: {
       method: 'POST',
       path: (instanceName) => `/message/sendText/${encodeURIComponent(instanceName)}`,
-    },
-    SEND_MEDIA: {
-      method: 'POST',
-      path: (instanceName) => `/message/sendMedia/${encodeURIComponent(instanceName)}`,
     },
   }),
   CHAT: Object.freeze({
@@ -223,7 +203,7 @@ function timingSafeEquals(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function startEvolutionApiProcess(commandSpec = EVO_COMMANDS.CUSTOM) {
+function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
   const usesCmdScript = process.platform === 'win32' && String(commandSpec.cmd).toLowerCase().endsWith('.cmd');
 
   log(
@@ -280,7 +260,7 @@ async function callEvoEndpoint(endpointDef, options = {}) {
   }
 
   const url = `${EVO_BASE_URL}${route}`;
-  log(`Calling Evolution API: ${endpointDef.method} ${route}`);
+  // log(`Calling Evolution API: ${endpointDef.method} ${route}`);
 
   const response = await fetch(url, {
     method: endpointDef.method,
@@ -328,69 +308,21 @@ async function waitForEvolutionApi(maxAttempts = 60, intervalMs = 1000) {
   }
 }
 
-/**
- * @param {any} raw
- * @returns {any[]}
- */
 function normalizeInstanceList(raw) {
-  if (Array.isArray(raw)) return raw;
-  if (raw && Array.isArray(raw.instances)) return raw.instances;
-  if (raw && Array.isArray(raw.data)) return raw.data;
-  return [];
+  return Array.isArray(raw) ? raw : [];
 }
 
-/**
- * @param {any} item
- * @returns {any}
- */
-function unwrapInstance(item) {
-  if (!item || typeof item !== 'object') return null;
-  return item.instance && typeof item.instance === 'object' ? item.instance : item;
-}
-
-/**
- * @param {any} item
- * @param {string} fallbackName
- * @returns {string}
- */
-function getInstanceName(item, fallbackName = '') {
-  const inst = unwrapInstance(item);
-  const candidate = (inst && (inst.instanceName || inst.name)) || (item && (item.instanceName || item.name));
-  return typeof candidate === 'string' && candidate.trim().length > 0 ? candidate.trim() : fallbackName;
-}
-
-/**
- * @param {any} payload
- * @returns {string}
- */
 function getConnectionState(payload) {
-  const inst = unwrapInstance(payload) || {};
-  const rawStatus =
-    inst.connectionStatus ??
-    inst.status ??
-    inst.state ??
-    (payload && payload.connectionStatus) ??
-    (payload && payload.state) ??
-    '';
-
-  if (typeof rawStatus === 'string') {
-    return rawStatus.trim().toLowerCase();
-  }
-  if (rawStatus && typeof rawStatus === 'object') {
-    const nested = rawStatus.state || rawStatus.status || rawStatus.connectionStatus || '';
-    return String(nested).trim().toLowerCase();
-  }
-  return 'unknown';
+  return payload?.instance?.state;
 }
 
 /**
+ * Extract sender phone digits from a fetchInstances item (ownerJid or number).
  * @param {any} item
  * @returns {string}
  */
-function getInstanceNumber(item) {
-  const inst = unwrapInstance(item) || {};
-  const raw =
-    inst.number || inst.ownerJid || inst.owner || inst.wuid || (item && item.number) || (item && item.ownerJid) || '';
+function extractSenderPhone(item) {
+  const raw = item?.ownerJid || item?.number || '';
   if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
   return raw.split('@')[0].trim();
 }
@@ -461,7 +393,7 @@ function promptQrScanInShell(instanceName, isRescan) {
  */
 async function cleanupOtherInstances(instances, targetInstanceName) {
   for (const entry of instances) {
-    const existingName = getInstanceName(entry, '');
+    const existingName = entry?.name;
     if (!existingName || existingName === targetInstanceName) {
       continue;
     }
@@ -493,7 +425,7 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
 
   await cleanupOtherInstances(list, instanceName);
 
-  const matchingEntry = list.find((entry) => getInstanceName(entry, '') === instanceName) || null;
+  const matchingEntry = list.find((entry) => entry?.name === instanceName) || null;
 
   if (!matchingEntry) {
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
@@ -509,7 +441,12 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
     return;
   }
 
-  const activeName = getInstanceName(matchingEntry, instanceName);
+  const activeName = matchingEntry.name;
+  const phone = extractSenderPhone(matchingEntry);
+  if (phone !== 'unknown') {
+    currentSenderPhone = phone;
+  }
+
   log(`Target instance "${activeName}" found. Checking connection state...`);
 
   await new Promise((resolve) => setTimeout(resolve, 2500));
@@ -523,14 +460,10 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
     log(`ConnectionState note for "${activeName}": ${err.message}`);
   }
 
-  const state = getConnectionState(statePayload || matchingEntry);
-  const number = getInstanceNumber(matchingEntry);
-  if (number && number !== 'unknown') {
-    currentSenderPhone = number;
-  }
+  const state = getConnectionState(statePayload) || matchingEntry.connectionStatus;
 
   if (state === 'open' || state === 'connected') {
-    log(`Instance "${activeName}" with number ${number} has started and is ready.`);
+    log(`Instance "${activeName}" with number ${currentSenderPhone} has started and is ready.`);
     return;
   }
 
@@ -550,7 +483,6 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
  * @param {string} [instanceName]
  */
 async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
-  let phoneNumber = 'unknown';
   let connectionState = 'error';
 
   try {
@@ -558,11 +490,11 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
       timeoutMs: 5000,
     });
     const list = normalizeInstanceList(rawInstances);
-    const matching = list.find((entry) => getInstanceName(entry, '') === instanceName) || list[0] || null;
+    const matching = list.find((entry) => entry?.name === instanceName) || null;
     if (matching) {
-      phoneNumber = getInstanceNumber(matching);
-      if (phoneNumber && phoneNumber !== 'unknown') {
-        currentSenderPhone = phoneNumber;
+      const phone = extractSenderPhone(matching);
+      if (phone !== 'unknown') {
+        currentSenderPhone = phone;
       }
     }
 
@@ -570,15 +502,33 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName) {
       params: [instanceName],
       timeoutMs: 5000,
     });
-    connectionState = getConnectionState(statePayload || matching);
+    connectionState = getConnectionState(statePayload) || matching?.connectionStatus || 'unknown';
   } catch {
     connectionState = 'error';
   }
 
   return {
-    phoneNumber,
+    phoneNumber: currentSenderPhone,
     connectionState,
   };
+}
+
+/**
+ * Send a JSON POST request to an app webhook endpoint.
+ * @param {string} url
+ * @param {any} payload
+ * @param {number} [timeoutMs]
+ */
+async function postToApp(url, payload, timeoutMs = 10000) {
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
 }
 
 /**
@@ -589,15 +539,7 @@ async function pushHealthToApp() {
   if (!CONFIG.appHealthUrl) return health;
 
   try {
-    const res = await fetch(CONFIG.appHealthUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
-      },
-      body: JSON.stringify(health),
-      signal: AbortSignal.timeout(8000),
-    });
+    const res = await postToApp(CONFIG.appHealthUrl, health, 8000);
     log(`Pushed health (phone=${health.phoneNumber}, state=${health.connectionState}) -> HTTP ${res.status}`);
   } catch (err) {
     log(`Failed to push health to app: ${err.message}`);
@@ -672,19 +614,58 @@ async function reportNotificationStatusToApp(payload) {
   if (!CONFIG.appUrl) return;
 
   try {
-    const res = await fetch(CONFIG.appUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(10000),
-    });
+    const res = await postToApp(CONFIG.appUrl, payload, 10000);
     log(`Reported status "${payload.status}" to app -> HTTP ${res.status}`);
   } catch (err) {
     log(`Failed to report status to app: ${err.message}`);
   }
+}
+
+/**
+ * Persist a failed notification attempt across notification_logs, audit_logs, and app webhook.
+ */
+async function recordFailedNotification({
+  notification,
+  quota,
+  startTime,
+  endTime,
+  reason,
+  requestPayload,
+  extraResponse = {},
+}) {
+  const previousFailures = getPreviousFailedAudits(notification.notifications_id);
+
+  saveNotificationLog({
+    notifications_id: notification.notifications_id,
+    notifications_persons_id: notification.notifications_persons_id,
+    sender_phone_number: currentSenderPhone,
+    recipient_phone_number: notification.number,
+    status: 'failed',
+    error: reason,
+    dailyQuota: quota.dailyQuota,
+    quotaLeft: quota.remaining,
+  });
+
+  saveAuditLog({
+    event_type: 'notification_send',
+    event_id: notification.notifications_id,
+    status: 'failed',
+    start_time: startTime,
+    end_time: endTime,
+    request_payload: requestPayload,
+    response_payload: {
+      error: reason,
+      ...extraResponse,
+      previousFailures,
+    },
+  });
+
+  await reportNotificationStatusToApp({
+    notifications_id: notification.notifications_id,
+    notifications_persons_id: notification.notifications_persons_id,
+    status: 'failed',
+    error: reason,
+  });
 }
 
 /**
@@ -750,40 +731,16 @@ async function runNotificationPullCycle() {
       const check = await isNumberOnWhatsApp(notification.number, CONFIG.defaultInstanceName);
       if (!check.exists) {
         const reason = `Number ${notification.number} is not registered on WhatsApp`;
-        const endTime = new Date().toISOString();
-        const previousFailures = getPreviousFailedAudits(notification.notifications_id);
         log(reason);
 
-        saveNotificationLog({
-          notifications_id: notification.notifications_id,
-          notifications_persons_id: notification.notifications_persons_id,
-          sender_phone_number: currentSenderPhone,
-          recipient_phone_number: notification.number,
-          status: 'failed',
-          error: reason,
-          dailyQuota: activeQuota.dailyQuota,
-          quotaLeft: activeQuota.remaining,
-        });
-
-        saveAuditLog({
-          event_type: 'notification_send',
-          event_id: notification.notifications_id,
-          status: 'failed',
-          start_time: startTime,
-          end_time: endTime,
-          request_payload: requestPayload,
-          response_payload: {
-            error: reason,
-            whatsappCheck: check,
-            previousFailures,
-          },
-        });
-
-        await reportNotificationStatusToApp({
-          notifications_id: notification.notifications_id,
-          notifications_persons_id: notification.notifications_persons_id,
-          status: 'failed',
-          error: reason,
+        await recordFailedNotification({
+          notification,
+          quota: activeQuota,
+          startTime,
+          endTime: new Date().toISOString(),
+          reason,
+          requestPayload,
+          extraResponse: { whatsappCheck: check },
         });
       } else {
         const evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
@@ -833,40 +790,16 @@ async function runNotificationPullCycle() {
         });
       }
     } catch (sendErr) {
-      const endTime = new Date().toISOString();
-      const previousFailures = getPreviousFailedAudits(notification.notifications_id);
       log(`Failed to send notification to ${notification.number}: ${sendErr.message}`);
 
-      saveNotificationLog({
-        notifications_id: notification.notifications_id,
-        notifications_persons_id: notification.notifications_persons_id,
-        sender_phone_number: currentSenderPhone,
-        recipient_phone_number: notification.number,
-        status: 'failed',
-        error: sendErr.message,
-        dailyQuota: activeQuota.dailyQuota,
-        quotaLeft: activeQuota.remaining,
-      });
-
-      saveAuditLog({
-        event_type: 'notification_send',
-        event_id: notification.notifications_id,
-        status: 'failed',
-        start_time: startTime,
-        end_time: endTime,
-        request_payload: requestPayload,
-        response_payload: {
-          error: sendErr.message,
-          details: sendErr.details ?? null,
-          previousFailures,
-        },
-      });
-
-      await reportNotificationStatusToApp({
-        notifications_id: notification.notifications_id,
-        notifications_persons_id: notification.notifications_persons_id,
-        status: 'failed',
-        error: sendErr.message,
+      await recordFailedNotification({
+        notification,
+        quota: activeQuota,
+        startTime,
+        endTime: new Date().toISOString(),
+        reason: sendErr.message,
+        requestPayload,
+        extraResponse: { details: sendErr.details ?? null },
       });
     }
 
@@ -937,169 +870,6 @@ function startExpressDriver() {
       date: dateKey,
       report,
     });
-  });
-
-  // Business endpoint: enforces daily quota from env, calls internal Evolution API & notifies app
-  app.post('/api/driver/send-text', async (req, res, next) => {
-    const startTime = new Date().toISOString();
-    const {
-      number,
-      text,
-      instanceName = CONFIG.defaultInstanceName,
-      notifications_id = null,
-      notifications_persons_id = null,
-    } = req.body || {};
-
-    try {
-      if (!number || !text) {
-        return res.status(400).json({ error: 'number and text are required' });
-      }
-
-      const quota = getQuotaStatus();
-      if (quota.sentCount >= quota.dailyQuota) {
-        saveAuditLog({
-          event_type: 'notification_send',
-          event_id: notifications_id,
-          status: 'failed',
-          start_time: startTime,
-          end_time: new Date().toISOString(),
-          request_payload: {
-            source: 'api_send_text',
-            instanceName,
-            sender_phone_number: currentSenderPhone,
-            recipient_phone_number: number,
-            notifications_id,
-            notifications_persons_id,
-            text,
-          },
-          response_payload: {
-            error: 'Daily message sending quota reached',
-            quota,
-            previousFailures: getPreviousFailedAudits(notifications_id),
-          },
-        });
-
-        return res.status(429).json({
-          success: false,
-          error: 'Daily message sending quota reached',
-          date: quota.date,
-          dailyQuota: quota.dailyQuota,
-          sentCount: quota.sentCount,
-        });
-      }
-
-      let evoResult = null;
-      let cleanedNumber = sanitizePhoneNumber(number);
-      try {
-        const check = await isNumberOnWhatsApp(number, instanceName);
-        cleanedNumber = check.cleanedNumber || cleanedNumber;
-        if (!check.exists) {
-          const err = new Error(`Number ${number} is not registered on WhatsApp`);
-          err.status = 400;
-          throw err;
-        }
-
-        evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
-          params: [instanceName],
-          body: { number: check.cleanedNumber, text },
-        });
-      } catch (sendErr) {
-        const endTime = new Date().toISOString();
-        const previousFailures = getPreviousFailedAudits(notifications_id);
-
-        saveNotificationLog({
-          notifications_id,
-          notifications_persons_id,
-          sender_phone_number: currentSenderPhone,
-          recipient_phone_number: number,
-          status: 'failed',
-          error: sendErr.message,
-          dailyQuota: quota.dailyQuota,
-          quotaLeft: quota.remaining,
-        });
-
-        saveAuditLog({
-          event_type: 'notification_send',
-          event_id: notifications_id,
-          status: 'failed',
-          start_time: startTime,
-          end_time: endTime,
-          request_payload: {
-            source: 'api_send_text',
-            instanceName,
-            sender_phone_number: currentSenderPhone,
-            recipient_phone_number: cleanedNumber || number,
-            notifications_id,
-            notifications_persons_id,
-            text,
-          },
-          response_payload: {
-            error: sendErr.message,
-            details: sendErr.details ?? null,
-            previousFailures,
-          },
-        });
-
-        await reportNotificationStatusToApp({
-          notifications_id,
-          notifications_persons_id,
-          status: 'failed',
-          error: sendErr.message,
-        });
-        throw sendErr;
-      }
-
-      const endTime = new Date().toISOString();
-      const quotaLeftAfterSend = Math.max(0, quota.remaining - 1);
-
-      saveNotificationLog({
-        notifications_id,
-        notifications_persons_id,
-        sender_phone_number: currentSenderPhone,
-        recipient_phone_number: cleanedNumber || number,
-        status: 'sent',
-        dailyQuota: quota.dailyQuota,
-        quotaLeft: quotaLeftAfterSend,
-      });
-
-      const updatedQuota = getQuotaStatus();
-
-      saveAuditLog({
-        event_type: 'notification_send',
-        event_id: notifications_id,
-        status: 'sent',
-        start_time: startTime,
-        end_time: endTime,
-        request_payload: {
-          source: 'api_send_text',
-          instanceName,
-          sender_phone_number: currentSenderPhone,
-          recipient_phone_number: cleanedNumber || number,
-          notifications_id,
-          notifications_persons_id,
-          text,
-        },
-        response_payload: {
-          evoResult,
-          quota: updatedQuota,
-        },
-      });
-
-      await reportNotificationStatusToApp({
-        notifications_id,
-        notifications_persons_id,
-        status: 'sent',
-      });
-
-      return res.status(200).json({
-        success: true,
-        instanceName,
-        quota: updatedQuota,
-        evoResult,
-      });
-    } catch (err) {
-      return next(err);
-    }
   });
 
   // Centralized error handler
@@ -1232,7 +1002,7 @@ process.on('unhandledRejection', (reason) =>
       response_payload: null,
     });
 
-    startEvolutionApiProcess(EVO_COMMANDS.CUSTOM);
+    startEvolutionApiProcess(EVO_COMMAND);
     await waitForEvolutionApi();
     await bootstrapWhatsAppInstance(CONFIG.defaultInstanceName);
     startExpressDriver();
@@ -1246,7 +1016,7 @@ process.on('unhandledRejection', (reason) =>
 
 module.exports = {
   CONFIG,
-  EVO_COMMANDS,
+  EVO_COMMAND,
   EVO_ENDPOINTS,
   startEvolutionApiProcess,
   callEvoEndpoint,
