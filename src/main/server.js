@@ -182,9 +182,13 @@ function safeSaveAuditLog(entry) {
     log(`Audit log write error: ${(err && err.message) || err}`);
   }
 }
-
-function getQuotaStatus() {
-  return getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString());
+function getQuotaStatus(senderPhone = currentSenderPhone) {
+  const normalizedPhone = senderPhone && String(senderPhone).trim() ? String(senderPhone).trim() : 'unknown';
+  const quota = getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString(), normalizedPhone);
+  return {
+    ...quota,
+    phoneNumber: normalizedPhone,
+  };
 }
 
 /**
@@ -623,11 +627,24 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, opti
     connectionState = getConnectionState(statePayload) || matching?.connectionStatus || 'unknown';
 
     if (isConnectedState(connectionState)) {
+      const previousPhone = currentSenderPhone;
       if (phone !== 'unknown') {
         currentSenderPhone = phone;
       }
-      if (!isInstanceReady) {
-        log(`Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Resuming normal operation.`);
+      if (!isInstanceReady || previousPhone !== currentSenderPhone) {
+        log(
+          `Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Evaluating quota for ${currentSenderPhone}...`,
+        );
+        if (!shuttingDown && quotaExhaustedStoppedLoop && CONFIG.appNotificationUrl) {
+          const nextQuota = getQuotaStatus(currentSenderPhone);
+          if (nextQuota.sentCount < nextQuota.dailyQuota) {
+            log(
+              `Quota available for ${currentSenderPhone} (${nextQuota.sentCount}/${nextQuota.dailyQuota}). Resuming notification loop...`,
+            );
+            quotaExhaustedStoppedLoop = false;
+            startNotificationLoop();
+          }
+        }
       }
       isInstanceReady = true;
     } else if (isLoggedOutOrDisconnectedState(connectionState)) {
@@ -829,14 +846,14 @@ function scheduleNextLoopTick(ms) {
 /**
  * Stop notification loop and any pending send/poll delays while keeping health checks active.
  */
-function stopNotificationLoopForQuota(quota) {
+function stopNotificationLoopForQuota(quota, phoneNumber = currentSenderPhone) {
   if (loopTimer) {
     clearTimeout(loopTimer);
     loopTimer = null;
   }
   quotaExhaustedStoppedLoop = true;
   log(
-    `Daily quota reached (${quota.sentCount}/${quota.dailyQuota}). Stopping notification loop & delays; health checks remain active.`,
+    `Daily quota reached for phone ${phoneNumber} (${quota.sentCount}/${quota.dailyQuota}). Stopping notification loop & delays; health checks remain active.`,
   );
 }
 

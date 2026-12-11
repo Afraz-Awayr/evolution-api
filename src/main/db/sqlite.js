@@ -65,6 +65,9 @@ function initSqliteDatabase({ dbPath, trackedEnvKeys = [], onLog }) {
     CREATE INDEX IF NOT EXISTS idx_notification_logs_date_status
       ON notification_logs (date, status);
 
+    CREATE INDEX IF NOT EXISTS idx_notification_logs_date_sender_status
+      ON notification_logs (date, sender_phone_number, status);
+
     CREATE TABLE IF NOT EXISTS env_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       date TEXT NOT NULL,
@@ -136,29 +139,46 @@ function recordStartupEnvLogs(trackedEnvKeys) {
 }
 
 /**
- * Derive today's sent count directly from notification_logs and compare with live .env quota.
+ * Derive today's sent count from notification_logs (scoped to senderPhone when known)
+ * and compare with live .env quota.
  * @param {number} dailyQuotaLimit
  * @param {string} [dateKey]
+ * @param {string | null} [senderPhone]
  */
-function getQuotaStatus(dailyQuotaLimit, dateKey = getTodayDateString()) {
+function getQuotaStatus(dailyQuotaLimit, dateKey = getTodayDateString(), senderPhone = null) {
   const dailyQuota = Number.isFinite(dailyQuotaLimit) ? Math.max(0, Math.floor(dailyQuotaLimit)) : 0;
+  const normalizedPhone =
+    typeof senderPhone === 'string' && senderPhone.trim() && senderPhone.trim() !== 'unknown'
+      ? senderPhone.trim()
+      : null;
   let sentCount = 0;
 
   if (db) {
-    const row = db
-      .prepare(
-        `
-        SELECT COUNT(*) AS count
-        FROM notification_logs
-        WHERE date = ? AND status = 'sent'
-      `,
-      )
-      .get(dateKey);
+    const row = normalizedPhone
+      ? db
+          .prepare(
+            `
+            SELECT COUNT(*) AS count
+            FROM notification_logs
+            WHERE date = ? AND sender_phone_number = ? AND status = 'sent'
+          `,
+          )
+          .get(dateKey, normalizedPhone)
+      : db
+          .prepare(
+            `
+            SELECT COUNT(*) AS count
+            FROM notification_logs
+            WHERE date = ? AND status = 'sent'
+          `,
+          )
+          .get(dateKey);
     sentCount = row ? Number(row.count || 0) : 0;
   }
 
   return {
     date: dateKey,
+    phoneNumber: normalizedPhone || 'unknown',
     dailyQuota,
     sentCount,
     remaining: Math.max(0, dailyQuota - sentCount),
