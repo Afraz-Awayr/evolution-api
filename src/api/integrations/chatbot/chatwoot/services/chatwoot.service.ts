@@ -1546,7 +1546,7 @@ export class ChatwootService {
           const lastMessage = await this.prismaRepository.message.findFirst({
             where: {
               key: {
-                path: ['fromMe'],
+                path: this.prismaRepository.jsonPath(['fromMe']),
                 equals: false,
               },
               instanceId: instance.instanceId,
@@ -1576,7 +1576,7 @@ export class ChatwootService {
               where: {
                 instanceId: instance.instanceId,
                 key: {
-                  path: ['id'],
+                  path: this.prismaRepository.jsonPath(['id']),
                   equals: key.id,
                 },
               },
@@ -1650,7 +1650,9 @@ export class ChatwootService {
       LIMIT 1
     `;
 
-    return (messages as MessageModel[])[0] || null;
+    return (
+      this.prismaRepository.parseJsonFields((messages as MessageModel[])[0], ['key', 'message', 'contextInfo']) || null
+    );
   }
 
   private async getReplyToIds(
@@ -2025,7 +2027,7 @@ export class ChatwootService {
           quotedMsg = await this.prismaRepository.message.findFirst({
             where: {
               key: {
-                path: ['id'],
+                path: this.prismaRepository.jsonPath(['id']),
                 equals: quotedId,
               },
               chatwootMessageId: {
@@ -2337,7 +2339,7 @@ export class ChatwootService {
             await this.prismaRepository.message.deleteMany({
               where: {
                 key: {
-                  path: ['id'],
+                  path: this.prismaRepository.jsonPath(['id']),
                   equals: body.key.id,
                 },
                 instanceId: instance.instanceId,
@@ -2679,7 +2681,7 @@ export class ChatwootService {
         where: {
           Instance: { name: instance.instanceName },
           messageTimestamp: { gte: Number(dayjs().subtract(6, 'hours').unix()) },
-          AND: ids.map((id) => ({ key: { path: ['id'], not: id } })),
+          AND: ids.map((id) => ({ key: { path: this.prismaRepository.jsonPath(['id']), not: id } })),
         },
       });
 

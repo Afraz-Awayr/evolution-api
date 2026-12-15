@@ -623,10 +623,16 @@ export class ChannelStartupService {
         messageType: query?.where?.messageType,
         ...timestampFilter,
         AND: [
-          keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
-          keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
-          keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-          keyFilters?.participants ? { key: { path: ['participants'], equals: keyFilters?.participants } } : {},
+          keyFilters?.id ? { key: { path: this.prismaRepository.jsonPath(['id']), equals: keyFilters?.id } } : {},
+          keyFilters?.fromMe
+            ? { key: { path: this.prismaRepository.jsonPath(['fromMe']), equals: keyFilters?.fromMe } }
+            : {},
+          keyFilters?.remoteJid
+            ? { key: { path: this.prismaRepository.jsonPath(['remoteJid']), equals: keyFilters?.remoteJid } }
+            : {},
+          keyFilters?.participants
+            ? { key: { path: this.prismaRepository.jsonPath(['participants']), equals: keyFilters?.participants } }
+            : {},
         ],
       },
     });
@@ -647,10 +653,16 @@ export class ChannelStartupService {
         messageType: query?.where?.messageType,
         ...timestampFilter,
         AND: [
-          keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
-          keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
-          keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-          keyFilters?.participants ? { key: { path: ['participants'], equals: keyFilters?.participants } } : {},
+          keyFilters?.id ? { key: { path: this.prismaRepository.jsonPath(['id']), equals: keyFilters?.id } } : {},
+          keyFilters?.fromMe
+            ? { key: { path: this.prismaRepository.jsonPath(['fromMe']), equals: keyFilters?.fromMe } }
+            : {},
+          keyFilters?.remoteJid
+            ? { key: { path: this.prismaRepository.jsonPath(['remoteJid']), equals: keyFilters?.remoteJid } }
+            : {},
+          keyFilters?.participants
+            ? { key: { path: this.prismaRepository.jsonPath(['participants']), equals: keyFilters?.participants } }
+            : {},
         ],
       },
       orderBy: {
@@ -741,67 +753,143 @@ export class ChannelStartupService {
     const limit = query?.take ? Prisma.sql`LIMIT ${query.take}` : Prisma.sql``;
     const offset = query?.skip ? Prisma.sql`OFFSET ${query.skip}` : Prisma.sql``;
 
-    const results = await this.prismaRepository.$queryRaw`
-      WITH rankedMessages AS (
-        SELECT DISTINCT ON ("Message"."key"->>'remoteJid') 
-          "Contact"."id" as "contactId",
-          "Message"."key"->>'remoteJid' as "remoteJid",
-          CASE 
-            WHEN "Message"."key"->>'remoteJid' LIKE '%@g.us' THEN COALESCE("Chat"."name", "Contact"."pushName")
-            ELSE COALESCE("Contact"."pushName", "Message"."pushName")
-          END as "pushName",
-          "Contact"."profilePicUrl",
-          COALESCE(
-            to_timestamp("Message"."messageTimestamp"::double precision), 
-            "Contact"."updatedAt"
-          ) as "updatedAt",
-          "Chat"."name" as "pushName",
-          "Chat"."createdAt" as "windowStart",
-          "Chat"."createdAt" + INTERVAL '24 hours' as "windowExpires",
-          "Chat"."unreadMessages" as "unreadMessages",
-          CASE WHEN "Chat"."createdAt" + INTERVAL '24 hours' > NOW() THEN true ELSE false END as "windowActive",
-          "Message"."id" AS "lastMessageId",
-          "Message"."key" AS "lastMessage_key",
-          CASE
-            WHEN "Message"."key"->>'fromMe' = 'true' THEN 'Você'
-            ELSE "Message"."pushName"
-          END AS "lastMessagePushName",
-          "Message"."participant" AS "lastMessageParticipant",
-          "Message"."messageType" AS "lastMessageMessageType",
-          "Message"."message" AS "lastMessageMessage",
-          "Message"."contextInfo" AS "lastMessageContextInfo",
-          "Message"."source" AS "lastMessageSource",
-          "Message"."messageTimestamp" AS "lastMessageMessageTimestamp",
-          "Message"."instanceId" AS "lastMessageInstanceId",
-          "Message"."sessionId" AS "lastMessageSessionId",
-          "Message"."status" AS "lastMessageStatus"
-        FROM "Message"
-        LEFT JOIN "Contact" ON "Contact"."remoteJid" = "Message"."key"->>'remoteJid' AND "Contact"."instanceId" = "Message"."instanceId"
-        LEFT JOIN "Chat" ON "Chat"."remoteJid" = "Message"."key"->>'remoteJid' AND "Chat"."instanceId" = "Message"."instanceId"
-        WHERE "Message"."instanceId" = ${this.instanceId}
-        ${remoteJid ? Prisma.sql`AND "Message"."key"->>'remoteJid' = ${remoteJid}` : Prisma.sql``}
-        ${timestampFilter}
-        ORDER BY "Message"."key"->>'remoteJid', "Message"."messageTimestamp" DESC
-      )
-      SELECT * FROM rankedMessages 
-      ORDER BY "updatedAt" DESC NULLS LAST
-      ${limit}
-      ${offset};
-    `;
+    const results = this.prismaRepository.isSqlite
+      ? await this.prismaRepository.$queryRaw`
+          WITH rankedMessages AS (
+            SELECT
+              ROW_NUMBER() OVER (
+                PARTITION BY "Message"."key"->>'remoteJid'
+                ORDER BY "Message"."messageTimestamp" DESC
+              ) AS "rn",
+              "Contact"."id" as "contactId",
+              "Message"."key"->>'remoteJid' as "remoteJid",
+              CASE
+                WHEN "Message"."key"->>'remoteJid' LIKE '%@g.us' THEN COALESCE("Chat"."name", "Contact"."pushName")
+                ELSE COALESCE("Contact"."pushName", "Message"."pushName")
+              END as "pushName",
+              "Contact"."profilePicUrl",
+              COALESCE(
+                "Message"."messageTimestamp" * 1000,
+                "Contact"."updatedAt"
+              ) as "updatedAt",
+              "Chat"."name" as "pushName",
+              CASE
+                WHEN typeof("Chat"."createdAt") = 'text' THEN (unixepoch("Chat"."createdAt") * 1000)
+                ELSE "Chat"."createdAt"
+              END as "windowStart",
+              CASE
+                WHEN typeof("Chat"."createdAt") = 'text' THEN (unixepoch("Chat"."createdAt") * 1000) + 86400000
+                ELSE "Chat"."createdAt" + 86400000
+              END as "windowExpires",
+              "Chat"."unreadMessages" as "unreadMessages",
+              CASE
+                WHEN (
+                  CASE
+                    WHEN typeof("Chat"."createdAt") = 'text' THEN (unixepoch("Chat"."createdAt") * 1000)
+                    ELSE "Chat"."createdAt"
+                  END
+                ) + 86400000 > (unixepoch('now') * 1000) THEN 1
+                ELSE 0
+              END as "windowActive",
+              "Message"."id" AS "lastMessageId",
+              "Message"."key" AS "lastMessage_key",
+              CASE
+                WHEN json_extract("Message"."key", '$.fromMe') = 1 OR "Message"."key"->>'fromMe' = 'true' THEN 'Você'
+                ELSE "Message"."pushName"
+              END AS "lastMessagePushName",
+              "Message"."participant" AS "lastMessageParticipant",
+              "Message"."messageType" AS "lastMessageMessageType",
+              "Message"."message" AS "lastMessageMessage",
+              "Message"."contextInfo" AS "lastMessageContextInfo",
+              "Message"."source" AS "lastMessageSource",
+              "Message"."messageTimestamp" AS "lastMessageMessageTimestamp",
+              "Message"."instanceId" AS "lastMessageInstanceId",
+              "Message"."sessionId" AS "lastMessageSessionId",
+              "Message"."status" AS "lastMessageStatus"
+            FROM "Message"
+            LEFT JOIN "Contact" ON "Contact"."remoteJid" = "Message"."key"->>'remoteJid' AND "Contact"."instanceId" = "Message"."instanceId"
+            LEFT JOIN "Chat" ON "Chat"."remoteJid" = "Message"."key"->>'remoteJid' AND "Chat"."instanceId" = "Message"."instanceId"
+            WHERE "Message"."instanceId" = ${this.instanceId}
+            ${remoteJid ? Prisma.sql`AND "Message"."key"->>'remoteJid' = ${remoteJid}` : Prisma.sql``}
+            ${timestampFilter}
+          )
+          SELECT * FROM rankedMessages
+          WHERE "rn" = 1
+          ORDER BY "updatedAt" DESC NULLS LAST
+          ${limit}
+          ${offset};
+        `
+      : await this.prismaRepository.$queryRaw`
+          WITH rankedMessages AS (
+            SELECT DISTINCT ON ("Message"."key"->>'remoteJid') 
+              "Contact"."id" as "contactId",
+              "Message"."key"->>'remoteJid' as "remoteJid",
+              CASE 
+                WHEN "Message"."key"->>'remoteJid' LIKE '%@g.us' THEN COALESCE("Chat"."name", "Contact"."pushName")
+                ELSE COALESCE("Contact"."pushName", "Message"."pushName")
+              END as "pushName",
+              "Contact"."profilePicUrl",
+              COALESCE(
+                to_timestamp("Message"."messageTimestamp"::double precision), 
+                "Contact"."updatedAt"
+              ) as "updatedAt",
+              "Chat"."name" as "pushName",
+              "Chat"."createdAt" as "windowStart",
+              "Chat"."createdAt" + INTERVAL '24 hours' as "windowExpires",
+              "Chat"."unreadMessages" as "unreadMessages",
+              CASE WHEN "Chat"."createdAt" + INTERVAL '24 hours' > NOW() THEN true ELSE false END as "windowActive",
+              "Message"."id" AS "lastMessageId",
+              "Message"."key" AS "lastMessage_key",
+              CASE
+                WHEN "Message"."key"->>'fromMe' = 'true' THEN 'Você'
+                ELSE "Message"."pushName"
+              END AS "lastMessagePushName",
+              "Message"."participant" AS "lastMessageParticipant",
+              "Message"."messageType" AS "lastMessageMessageType",
+              "Message"."message" AS "lastMessageMessage",
+              "Message"."contextInfo" AS "lastMessageContextInfo",
+              "Message"."source" AS "lastMessageSource",
+              "Message"."messageTimestamp" AS "lastMessageMessageTimestamp",
+              "Message"."instanceId" AS "lastMessageInstanceId",
+              "Message"."sessionId" AS "lastMessageSessionId",
+              "Message"."status" AS "lastMessageStatus"
+            FROM "Message"
+            LEFT JOIN "Contact" ON "Contact"."remoteJid" = "Message"."key"->>'remoteJid' AND "Contact"."instanceId" = "Message"."instanceId"
+            LEFT JOIN "Chat" ON "Chat"."remoteJid" = "Message"."key"->>'remoteJid' AND "Chat"."instanceId" = "Message"."instanceId"
+            WHERE "Message"."instanceId" = ${this.instanceId}
+            ${remoteJid ? Prisma.sql`AND "Message"."key"->>'remoteJid' = ${remoteJid}` : Prisma.sql``}
+            ${timestampFilter}
+            ORDER BY "Message"."key"->>'remoteJid', "Message"."messageTimestamp" DESC
+          )
+          SELECT * FROM rankedMessages 
+          ORDER BY "updatedAt" DESC NULLS LAST
+          ${limit}
+          ${offset};
+        `;
+
+    const toDateValue = (value: any) => {
+      if (value === null || value === undefined) return value;
+      if (value instanceof Date) return value;
+      if (typeof value === 'bigint' || typeof value === 'number') return new Date(Number(value));
+      return new Date(value);
+    };
 
     if (results && isArray(results) && results.length > 0) {
       const mappedResults = results.map((contact) => {
         const lastMessage = contact.lastMessageId
           ? {
               id: contact.lastMessageId,
-              key: contact.lastMessage_key,
+              key: this.prismaRepository.parseJsonValue(contact.lastMessage_key),
               pushName: contact.lastMessagePushName,
               participant: contact.lastMessageParticipant,
               messageType: contact.lastMessageMessageType,
-              message: contact.lastMessageMessage,
-              contextInfo: contact.lastMessageContextInfo,
+              message: this.prismaRepository.parseJsonValue(contact.lastMessageMessage),
+              contextInfo: this.prismaRepository.parseJsonValue(contact.lastMessageContextInfo),
               source: contact.lastMessageSource,
-              messageTimestamp: contact.lastMessageMessageTimestamp,
+              messageTimestamp:
+                contact.lastMessageMessageTimestamp != null
+                  ? Number(contact.lastMessageMessageTimestamp)
+                  : contact.lastMessageMessageTimestamp,
               instanceId: contact.lastMessageInstanceId,
               sessionId: contact.lastMessageSessionId,
               status: contact.lastMessageStatus,
@@ -813,12 +901,12 @@ export class ChannelStartupService {
           remoteJid: contact.remoteJid,
           pushName: contact.pushName,
           profilePicUrl: contact.profilePicUrl,
-          updatedAt: contact.updatedAt,
-          windowStart: contact.windowStart,
-          windowExpires: contact.windowExpires,
-          windowActive: contact.windowActive,
+          updatedAt: toDateValue(contact.updatedAt),
+          windowStart: toDateValue(contact.windowStart),
+          windowExpires: toDateValue(contact.windowExpires),
+          windowActive: Boolean(contact.windowActive),
           lastMessage: lastMessage ? this.cleanMessageData(lastMessage) : undefined,
-          unreadCount: contact.unreadMessages,
+          unreadCount: contact.unreadMessages != null ? Number(contact.unreadMessages) : contact.unreadMessages,
           isSaved: !!contact.contactId,
         };
       });

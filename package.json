@@ -10,6 +10,7 @@
     "./dist/main.js",
     "./dist/translations/**/*",
     "./src/main/db/sqlite.js",
+    "./prisma/sqlite-migrations/**/*",
     "node_modules/@jimp/plugin-print/**/*",
     "node_modules/@jimp/**/*",
     "node_modules/jimp/**/*",

@@ -8,6 +8,7 @@ const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const dotenv = require('dotenv');
 const express = require('express');
 const {
@@ -239,6 +240,116 @@ function timingSafeEquals(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+/**
+ * Applies any pending SQLite Prisma migrations from `prisma/sqlite-migrations`
+ * to `dbFilePath` (creating the database file if it does not exist).
+ * @param {string} dbFilePath
+ */
+function ensureSqliteDatabaseMigrated(dbFilePath) {
+  const migrationsDir = path.resolve(__dirname, '../../prisma/sqlite-migrations');
+  if (!fs.existsSync(migrationsDir)) {
+    log(`SQLite migrations directory not found at ${migrationsDir}; skipping auto-migrate.`);
+    return;
+  }
+
+  const migrationDirs = fs
+    .readdirSync(migrationsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+
+  if (migrationDirs.length === 0) return;
+
+  const sqliteDb = new DatabaseSync(dbFilePath);
+  try {
+    sqliteDb.exec(`
+      CREATE TABLE IF NOT EXISTS "_prisma_migrations" (
+        "id" TEXT PRIMARY KEY NOT NULL,
+        "checksum" TEXT NOT NULL,
+        "finished_at" DATETIME,
+        "migration_name" TEXT NOT NULL,
+        "logs" TEXT,
+        "rolled_back_at" DATETIME,
+        "started_at" DATETIME NOT NULL DEFAULT current_timestamp,
+        "applied_steps_count" INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+
+    const existingInstance = sqliteDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Instance'")
+      .get();
+
+    const appliedRows = sqliteDb.prepare('SELECT migration_name FROM "_prisma_migrations"').all();
+    const appliedNames = new Set(appliedRows.map((row) => row.migration_name));
+
+    for (const dirName of migrationDirs) {
+      if (appliedNames.has(dirName)) continue;
+      // If DB already has tables from a manual setup without _prisma_migrations, avoid re-running init
+      if (existingInstance && appliedNames.size === 0 && dirName.endsWith('_init')) {
+        continue;
+      }
+
+      const sqlPath = path.join(migrationsDir, dirName, 'migration.sql');
+      if (!fs.existsSync(sqlPath)) continue;
+
+      const sql = fs.readFileSync(sqlPath, 'utf8');
+      const checksum = crypto.createHash('sha256').update(sql).digest('hex');
+
+      sqliteDb.exec('BEGIN');
+      try {
+        sqliteDb.exec(sql);
+        sqliteDb
+          .prepare(
+            `INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "applied_steps_count")
+             VALUES (?, ?, current_timestamp, ?, 1)`,
+          )
+          .run(crypto.randomUUID(), checksum, dirName);
+        sqliteDb.exec('COMMIT');
+        log(`Applied SQLite migration: ${dirName}`);
+      } catch (err) {
+        sqliteDb.exec('ROLLBACK');
+        throw err;
+      }
+    }
+  } finally {
+    sqliteDb.close();
+  }
+}
+
+/**
+ * Resolves relative SQLite `file:` URIs against `baseDir` on disk so packaged
+ * executables (`pkg`) do not resolve them inside the read-only snapshot, and
+ * ensures the database file and its migrations exist.
+ * @param {Record<string, string | undefined>} envObj
+ * @param {string} [baseDir]
+ */
+function normalizeSqliteEnvUri(envObj, baseDir = process.cwd()) {
+  const provider = String(envObj.DATABASE_PROVIDER || '').toLowerCase();
+  if (provider !== 'sqlite') {
+    return;
+  }
+
+  const defaultEvoDbPath = path.resolve(baseDir, 'data', 'driver.internal.sqlite');
+  const uri = envObj.DATABASE_CONNECTION_URI || `file:${defaultEvoDbPath}`;
+  if (typeof uri !== 'string' || !uri.startsWith('file:')) {
+    return;
+  }
+
+  const withoutProtocol = uri.slice('file:'.length);
+  const queryIndex = withoutProtocol.indexOf('?');
+  const rawPath = queryIndex >= 0 ? withoutProtocol.slice(0, queryIndex) : withoutProtocol;
+  const querySuffix = queryIndex >= 0 ? withoutProtocol.slice(queryIndex) : '';
+
+  if (!rawPath || rawPath === ':memory:') {
+    return;
+  }
+
+  const resolvedPath = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(baseDir, rawPath);
+  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+  ensureSqliteDatabaseMigrated(resolvedPath);
+  envObj.DATABASE_CONNECTION_URI = `file:${resolvedPath.replace(/\\/g, '/')}${querySuffix}`;
+}
+
 function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
   log(
     `Starting Evolution API on ${CONFIG.evoHost}:${CONFIG.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
@@ -246,6 +357,7 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
 
   const childEnv = { ...process.env };
   delete childEnv.PKG_EXECPATH;
+  normalizeSqliteEnvUri(childEnv, process.cwd());
 
   evoChild = spawn(commandSpec.cmd, commandSpec.args, {
     cwd: process.cwd(),

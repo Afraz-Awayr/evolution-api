@@ -529,25 +529,31 @@ export class BaileysStartupService extends ChannelStartupService {
         AND "key"->>'id' = ${key.id}
       `) as proto.IWebMessageInfo[];
 
+      const firstMessage = this.prismaRepository.parseJsonFields(webMessageInfo[0] as any, [
+        'key',
+        'message',
+        'contextInfo',
+      ]) as proto.IWebMessageInfo;
+
       if (full) {
-        return webMessageInfo[0];
+        return firstMessage;
       }
-      if (webMessageInfo[0].message?.pollCreationMessage) {
-        const messageSecretBase64 = webMessageInfo[0].message?.messageContextInfo?.messageSecret;
+      if (firstMessage.message?.pollCreationMessage) {
+        const messageSecretBase64 = firstMessage.message?.messageContextInfo?.messageSecret;
 
         if (typeof messageSecretBase64 === 'string') {
           const messageSecret = Buffer.from(messageSecretBase64, 'base64');
 
           const msg = {
             messageContextInfo: { messageSecret },
-            pollCreationMessage: webMessageInfo[0].message?.pollCreationMessage,
+            pollCreationMessage: firstMessage.message?.pollCreationMessage,
           };
 
           return msg;
         }
       }
 
-      return webMessageInfo[0].message;
+      return firstMessage.message;
     } catch {
       return { conversation: '' };
     }
@@ -770,7 +776,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
       if (chatsToInsert.length > 0) {
         if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS)
-          await this.prismaRepository.chat.createMany({ data: chatsToInsert, skipDuplicates: true });
+          await this.prismaRepository.createManyIgnoreDuplicates('chat', chatsToInsert);
       }
     },
 
@@ -819,7 +825,7 @@ export class BaileysStartupService extends ChannelStartupService {
           this.sendDataWebhook(Events.CONTACTS_UPSERT, contactsRaw);
 
           if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
-            await this.prismaRepository.contact.createMany({ data: contactsRaw, skipDuplicates: true });
+            await this.prismaRepository.createManyIgnoreDuplicates('contact', contactsRaw);
 
           const usersContacts = contactsRaw.filter((c) => c.remoteJid.includes('@s.whatsapp'));
           if (usersContacts) {
@@ -992,7 +998,7 @@ export class BaileysStartupService extends ChannelStartupService {
         this.sendDataWebhook(Events.CHATS_SET, chatsRaw);
 
         if (this.configService.get<Database>('DATABASE').SAVE_DATA.HISTORIC) {
-          await this.prismaRepository.chat.createMany({ data: chatsRaw, skipDuplicates: true });
+          await this.prismaRepository.createManyIgnoreDuplicates('chat', chatsRaw);
         }
 
         const messagesRaw: any[] = [];
@@ -1052,7 +1058,7 @@ export class BaileysStartupService extends ChannelStartupService {
         });
 
         if (this.configService.get<Database>('DATABASE').SAVE_DATA.HISTORIC) {
-          await this.prismaRepository.message.createMany({ data: messagesRaw, skipDuplicates: true });
+          await this.prismaRepository.createManyIgnoreDuplicates('message', messagesRaw);
         }
 
         if (
@@ -1643,7 +1649,7 @@ export class BaileysStartupService extends ChannelStartupService {
               AND "key"->>'id' = ${searchId}
               LIMIT 1
             `) as any[];
-            findMessage = messages[0] || null;
+            findMessage = this.prismaRepository.parseJsonFields(messages[0], ['key', 'message', 'contextInfo']) || null;
 
             if (!findMessage?.id) {
               this.logger.warn(`Original message not found for update. Skipping. Key: ${JSON.stringify(key)}`);
@@ -3776,7 +3782,7 @@ export class BaileysStartupService extends ChannelStartupService {
         if (messageId) {
           const isLogicalDeleted = configService.get<Database>('DATABASE').DELETE_DATA.LOGICAL_MESSAGE_DELETE;
           let message = await this.prismaRepository.message.findFirst({
-            where: { key: { path: ['id'], equals: messageId } },
+            where: { key: { path: this.prismaRepository.jsonPath(['id']), equals: messageId } },
           });
           if (isLogicalDeleted) {
             if (!message) return response;
@@ -4196,7 +4202,7 @@ export class BaileysStartupService extends ChannelStartupService {
           const messageId = messageSent.message?.protocolMessage?.key?.id;
           if (messageId && this.configService.get<Database>('DATABASE').SAVE_DATA.NEW_MESSAGE) {
             let message = await this.prismaRepository.message.findFirst({
-              where: { key: { path: ['id'], equals: messageId } },
+              where: { key: { path: this.prismaRepository.jsonPath(['id']), equals: messageId } },
             });
             if (!message) throw new NotFoundException('Message not found');
 
@@ -4735,15 +4741,25 @@ export class BaileysStartupService extends ChannelStartupService {
     if (timestamp === undefined || timestamp === null) return 0;
 
     // Use raw SQL to avoid JSON path issues
-    const result = await this.prismaRepository.$executeRaw`
-      UPDATE "Message"
-      SET "status" = ${status[4]}
-      WHERE "instanceId" = ${this.instanceId}
-      AND "key"->>'remoteJid' = ${remoteJid}
-      AND ("key"->>'fromMe')::boolean = false
-      AND "messageTimestamp" <= ${timestamp}
-      AND ("status" IS NULL OR "status" = ${status[3]})
-    `;
+    const result = this.prismaRepository.isSqlite
+      ? await this.prismaRepository.$executeRaw`
+          UPDATE "Message"
+          SET "status" = ${status[4]}
+          WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${remoteJid}
+          AND (json_extract("key", '$.fromMe') = 0 OR "key"->>'fromMe' = 'false')
+          AND "messageTimestamp" <= ${timestamp}
+          AND ("status" IS NULL OR "status" = ${status[3]})
+        `
+      : await this.prismaRepository.$executeRaw`
+          UPDATE "Message"
+          SET "status" = ${status[4]}
+          WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${remoteJid}
+          AND ("key"->>'fromMe')::boolean = false
+          AND "messageTimestamp" <= ${timestamp}
+          AND ("status" IS NULL OR "status" = ${status[3]})
+        `;
 
     if (result) {
       if (result > 0) {
@@ -4757,16 +4773,26 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async updateChatUnreadMessages(remoteJid: string): Promise<number> {
+    const unreadQuery = this.prismaRepository.isSqlite
+      ? this.prismaRepository.$queryRaw`
+          SELECT COUNT(*) as count FROM "Message"
+          WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${remoteJid}
+          AND (json_extract("key", '$.fromMe') = 0 OR "key"->>'fromMe' = 'false')
+          AND "status" = ${status[3]}
+        `
+      : this.prismaRepository.$queryRaw`
+          SELECT COUNT(*)::int as count FROM "Message"
+          WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${remoteJid}
+          AND ("key"->>'fromMe')::boolean = false
+          AND "status" = ${status[3]}
+        `;
+
     const [chat, unreadMessages] = await Promise.all([
       this.prismaRepository.chat.findFirst({ where: { remoteJid } }),
       // Use raw SQL to avoid JSON path issues
-      this.prismaRepository.$queryRaw`
-        SELECT COUNT(*)::int as count FROM "Message"
-        WHERE "instanceId" = ${this.instanceId}
-        AND "key"->>'remoteJid' = ${remoteJid}
-        AND ("key"->>'fromMe')::boolean = false
-        AND "status" = ${status[3]}
-      `.then((result: any[]) => result[0]?.count || 0),
+      unreadQuery.then((result: any[]) => Number(result[0]?.count ?? 0)),
     ]);
 
     if (chat && chat.unreadMessages !== unreadMessages) {
@@ -4777,6 +4803,22 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async addLabel(labelId: string, instanceId: string, chatId: string) {
+    if (this.prismaRepository.isSqlite) {
+      const existingChat = await this.prismaRepository.chat.findUnique({
+        where: { instanceId_remoteJid: { instanceId, remoteJid: chatId } },
+        select: { labels: true },
+      });
+      const currentLabels = Array.isArray(existingChat?.labels) ? (existingChat.labels as string[]) : [];
+      const nextLabels = Array.from(new Set([...currentLabels, labelId]));
+
+      await this.prismaRepository.chat.upsert({
+        where: { instanceId_remoteJid: { instanceId, remoteJid: chatId } },
+        create: { instanceId, remoteJid: chatId, labels: nextLabels },
+        update: { labels: nextLabels },
+      });
+      return;
+    }
+
     const id = cuid();
 
     await this.prismaRepository.$executeRawUnsafe(
@@ -4801,6 +4843,22 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async removeLabel(labelId: string, instanceId: string, chatId: string) {
+    if (this.prismaRepository.isSqlite) {
+      const existingChat = await this.prismaRepository.chat.findUnique({
+        where: { instanceId_remoteJid: { instanceId, remoteJid: chatId } },
+        select: { labels: true },
+      });
+      const currentLabels = Array.isArray(existingChat?.labels) ? (existingChat.labels as string[]) : [];
+      const nextLabels = currentLabels.filter((elem) => elem !== labelId);
+
+      await this.prismaRepository.chat.upsert({
+        where: { instanceId_remoteJid: { instanceId, remoteJid: chatId } },
+        create: { instanceId, remoteJid: chatId, labels: [] },
+        update: { labels: nextLabels },
+      });
+      return;
+    }
+
     const id = cuid();
 
     await this.prismaRepository.$executeRawUnsafe(
@@ -5034,13 +5092,21 @@ export class BaileysStartupService extends ChannelStartupService {
         messageType: query?.where?.messageType,
         ...timestampFilter,
         AND: [
-          keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
-          keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
-          keyFilters?.participant ? { key: { path: ['participant'], equals: keyFilters?.participant } } : {},
+          keyFilters?.id ? { key: { path: this.prismaRepository.jsonPath(['id']), equals: keyFilters?.id } } : {},
+          keyFilters?.fromMe
+            ? { key: { path: this.prismaRepository.jsonPath(['fromMe']), equals: keyFilters?.fromMe } }
+            : {},
+          keyFilters?.participant
+            ? { key: { path: this.prismaRepository.jsonPath(['participant']), equals: keyFilters?.participant } }
+            : {},
           {
             OR: [
-              keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-              keyFilters?.remoteJidAlt ? { key: { path: ['remoteJidAlt'], equals: keyFilters?.remoteJidAlt } } : {},
+              keyFilters?.remoteJid
+                ? { key: { path: this.prismaRepository.jsonPath(['remoteJid']), equals: keyFilters?.remoteJid } }
+                : {},
+              keyFilters?.remoteJidAlt
+                ? { key: { path: this.prismaRepository.jsonPath(['remoteJidAlt']), equals: keyFilters?.remoteJidAlt } }
+                : {},
             ],
           },
         ],
@@ -5063,13 +5129,21 @@ export class BaileysStartupService extends ChannelStartupService {
         messageType: query?.where?.messageType,
         ...timestampFilter,
         AND: [
-          keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
-          keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
-          keyFilters?.participant ? { key: { path: ['participant'], equals: keyFilters?.participant } } : {},
+          keyFilters?.id ? { key: { path: this.prismaRepository.jsonPath(['id']), equals: keyFilters?.id } } : {},
+          keyFilters?.fromMe
+            ? { key: { path: this.prismaRepository.jsonPath(['fromMe']), equals: keyFilters?.fromMe } }
+            : {},
+          keyFilters?.participant
+            ? { key: { path: this.prismaRepository.jsonPath(['participant']), equals: keyFilters?.participant } }
+            : {},
           {
             OR: [
-              keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-              keyFilters?.remoteJidAlt ? { key: { path: ['remoteJidAlt'], equals: keyFilters?.remoteJidAlt } } : {},
+              keyFilters?.remoteJid
+                ? { key: { path: this.prismaRepository.jsonPath(['remoteJid']), equals: keyFilters?.remoteJid } }
+                : {},
+              keyFilters?.remoteJidAlt
+                ? { key: { path: this.prismaRepository.jsonPath(['remoteJidAlt']), equals: keyFilters?.remoteJidAlt } }
+                : {},
             ],
           },
         ],
