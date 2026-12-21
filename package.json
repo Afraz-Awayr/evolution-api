@@ -9,6 +9,9 @@
   "assets": [
     "./dist/main.js",
     "./dist/translations/**/*",
+    "./src/main/constants.js",
+    "./src/main/helper.functions.js",
+    "./src/main/evolution.helpers.js",
     "./src/main/db/sqlite.js",
     "./prisma/sqlite-migrations/**/*",
     "node_modules/@jimp/plugin-print/**/*",

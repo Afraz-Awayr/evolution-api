@@ -71,7 +71,7 @@ function initSqliteDatabase({ dbPath, trackedEnvKeys = [], onLog }) {
 
     CREATE TABLE IF NOT EXISTS env_logs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,
+      datetime TEXT NOT NULL,
       key TEXT NOT NULL,
       old_value TEXT,
       new_value TEXT,
@@ -96,6 +96,13 @@ function initSqliteDatabase({ dbPath, trackedEnvKeys = [], onLog }) {
       ON audit_logs (date, event_type, event_id);
   `);
 
+  const envCols = db.prepare('PRAGMA table_info(env_logs)').all();
+  const hasDateCol = envCols.some((c) => c.name === 'date');
+  const hasDatetimeCol = envCols.some((c) => c.name === 'datetime');
+  if (hasDateCol && !hasDatetimeCol) {
+    db.exec('ALTER TABLE env_logs RENAME COLUMN date TO datetime;');
+  }
+
   recordStartupEnvLogs(trackedEnvKeys);
   logFn(`SQLite database ready at ${dbPath}`);
   return db;
@@ -119,7 +126,7 @@ function recordStartupEnvLogs(trackedEnvKeys) {
   `);
 
   const insertLogStmt = db.prepare(`
-    INSERT INTO env_logs (date, key, old_value, new_value, created_at, updated_at)
+    INSERT INTO env_logs (datetime, key, old_value, new_value, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
@@ -130,7 +137,7 @@ function recordStartupEnvLogs(trackedEnvKeys) {
       const prevRow = latestByKeyStmt.get(key);
       const oldVal = prevRow ? String(prevRow.new_value ?? '') : null;
 
-      insertLogStmt.run(today, key, oldVal, currentVal, nowIso, nowIso);
+      insertLogStmt.run(nowIso, key, oldVal, currentVal, nowIso, nowIso);
     }
     db.exec('COMMIT');
   } catch (err) {
@@ -154,32 +161,22 @@ function getQuotaStatus(dailyQuotaLimit, dateKey = getTodayDateString(), senderP
       : null;
   let sentCount = 0;
 
-  if (db) {
-    const row = normalizedPhone
-      ? db
-          .prepare(
-            `
-            SELECT COUNT(*) AS count
-            FROM notification_logs
-            WHERE date = ? AND sender_phone_number = ? AND status = 'sent'
-          `,
-          )
-          .get(dateKey, normalizedPhone)
-      : db
-          .prepare(
-            `
-            SELECT COUNT(*) AS count
-            FROM notification_logs
-            WHERE date = ? AND status = 'sent'
-          `,
-          )
-          .get(dateKey);
+  if (db && normalizedPhone) {
+    const row = db
+      .prepare(
+        `
+        SELECT COUNT(*) AS count
+        FROM notification_logs
+        WHERE date = ? AND sender_phone_number = ? AND status = 'sent'
+      `,
+      )
+      .get(dateKey, normalizedPhone);
     sentCount = row ? Number(row.count || 0) : 0;
   }
 
   return {
     date: dateKey,
-    phoneNumber: normalizedPhone || 'unknown',
+    phoneNumber: normalizedPhone,
     dailyQuota,
     sentCount,
     remaining: Math.max(0, dailyQuota - sentCount),
@@ -244,8 +241,10 @@ function saveNotificationLog({
       Number(quotaLeft),
       nowIso,
     );
+    return true;
   } catch (err) {
     logFn(`Failed to save notification log to SQLite: ${err.message}`);
+    return false;
   }
 }
 
@@ -318,9 +317,19 @@ function getPreviousFailedAudits(eventId, limit = 10) {
     return db
       .prepare(
         `
-        SELECT id, date, event_type, status, start_time, end_time, request_payload, response_payload, created_at
+        SELECT
+          id,
+          date,
+          event_type,
+          status,
+          start_time,
+          end_time,
+          json_extract(response_payload, '$.error') AS error,
+          created_at
         FROM audit_logs
-        WHERE event_id = ? AND status = 'failed'
+        WHERE event_id = ?
+          AND event_type = 'notification_send'
+          AND status = 'failed'
         ORDER BY id DESC
         LIMIT ?
       `,
@@ -347,12 +356,12 @@ function getEnvChangeReportByDate(dateKey = getTodayDateString()) {
         MIN(created_at) AS first_seen_at,
         MAX(updated_at) AS last_seen_at
       FROM env_logs
-      WHERE date = ?
+      WHERE date(datetime, 'localtime') = ? OR substr(datetime, 1, 10) = ?
       GROUP BY key
       ORDER BY key ASC
     `,
     )
-    .all(dateKey);
+    .all(dateKey, dateKey);
 }
 
 function closeSqliteDatabase() {
@@ -362,7 +371,7 @@ function closeSqliteDatabase() {
   } catch {
     // Ignore close errors during shutdown
   }
-  db = null;
+  db = null;  
 }
 
 module.exports = {

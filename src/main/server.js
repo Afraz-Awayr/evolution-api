@@ -5,11 +5,6 @@ if (process.env.EVO_INTERNAL_MODE === '1') {
 }
 
 const { spawn } = require('node:child_process');
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
-const { DatabaseSync } = require('node:sqlite');
-const dotenv = require('dotenv');
 const express = require('express');
 const {
   getTodayDateString,
@@ -22,137 +17,49 @@ const {
   closeSqliteDatabase,
 } = require('./db/sqlite');
 
-// Load .env from current working directory or beside executable
-const cwdEnvPath = path.resolve(process.cwd(), '.env');
-const exeDirEnvPath = path.resolve(path.dirname(process.execPath), '.env');
-if (fs.existsSync(cwdEnvPath)) {
-  dotenv.config({ path: cwdEnvPath });
-} else if (fs.existsSync(exeDirEnvPath)) {
-  dotenv.config({ path: exeDirEnvPath });
-} else {
-  dotenv.config();
-}
-
-function getDailyQuotaFromEnv() {
-  const parsed = Number(process.env.DAILY_MESSAGE_QUOTA);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 100;
-}
-
-function getPositiveNumberFromEnv(name, fallback) {
-  const parsed = Number(process.env[name]);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-/**
- * Convert minutes (supports decimals like 0.5 for 30s) to milliseconds.
- * @param {number} minutes
- * @returns {number}
- */
-function minutesToMs(minutes) {
-  return Math.round(minutes * 60 * 1000);
-}
-
-const CONFIG = Object.freeze({
-  driverPort: Number(process.env.DRIVER_PORT || 1212),
-  driverApiKey: process.env.DRIVER_API_KEY || '',
-  evoHost: process.env.EVO_HOST || '127.0.0.1',
-  evoPort: Number(process.env.EVO_PORT || 4545),
-  evoApiKey: process.env.AUTHENTICATION_API_KEY || process.env.EVO_API_KEY || '',
-  defaultInstanceName: process.env.DEFAULT_INSTANCE_NAME || 'edumatic',
-  dailyMessageQuota: getDailyQuotaFromEnv(),
-  appUrl: process.env.APP_URL || '',
-  appHealthUrl: process.env.APP_HEALTH_URL || '',
-  appNotificationUrl: process.env.APP_NOTIFICATION_URL || '',
-  appApiKey: process.env.APP_API_KEY || '',
-  healthIntervalMinute: getPositiveNumberFromEnv('HEALTH_CHECK_INTERVAL_MINUTES', 1),
-  workingHoursStart: process.env.WORKING_HOURS_START || '09:00',
-  workingHoursEnd: process.env.WORKING_HOURS_END || '18:00',
-  minSendDelayMinutes: getPositiveNumberFromEnv('MIN_SEND_DELAY_MINUTES', 1),
-  maxSendDelayMinutes: getPositiveNumberFromEnv('MAX_SEND_DELAY_MINUTES', 3),
-  pollIntervalMinutes: getPositiveNumberFromEnv('POLL_INTERVAL_MINUTES', 1),
-  sqliteDbPath: process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), 'data', 'driver.sqlite'),
-});
-
-const TRACKED_ENV_KEYS = Object.freeze([
-  'DRIVER_PORT',
-  'EVO_HOST',
-  'EVO_PORT',
-  'DEFAULT_INSTANCE_NAME',
-  'DAILY_MESSAGE_QUOTA',
-  'APP_URL',
-  'APP_HEALTH_URL',
-  'APP_NOTIFICATION_URL',
-  'HEALTH_CHECK_INTERVAL_MINUTES',
-  'WORKING_HOURS_START',
-  'WORKING_HOURS_END',
-  'MIN_SEND_DELAY_MINUTES',
-  'MAX_SEND_DELAY_MINUTES',
-  'POLL_INTERVAL_MINUTES',
-]);
-
-const AUDIT_EVENT_TYPES = Object.freeze({
-  SERVER: 'server',
-  NOTIFICATION_SEND: 'notification_send',
-});
-
-const AUDIT_STATUS = Object.freeze({
-  STARTED: 'started',
-  STOPPED: 'stopped',
-  CRASHED: 'crashed',
-  SENT: 'sent',
-  FAILED: 'failed',
-});
-
-const EVO_BASE_URL = `http://${CONFIG.evoHost}:${CONFIG.evoPort}`;
-
-const EVO_COMMAND = Object.freeze({
-  cmd: process.execPath,
-  args: [],
-});
-
-const EVO_ENDPOINTS = Object.freeze({
-  INSTANCE: Object.freeze({
-    FETCH_ALL: {
-      method: 'GET',
-      path: () => '/instance/fetchInstances',
-    },
-    CREATE: {
-      method: 'POST',
-      path: () => '/instance/create',
-    },
-    CONNECT: {
-      method: 'GET',
-      path: (instanceName) => `/instance/connect/${encodeURIComponent(instanceName)}`,
-    },
-    CONNECTION_STATE: {
-      method: 'GET',
-      path: (instanceName) => `/instance/connectionState/${encodeURIComponent(instanceName)}`,
-    },
-    LOGOUT: {
-      method: 'DELETE',
-      path: (instanceName) => `/instance/logout/${encodeURIComponent(instanceName)}`,
-    },
-    DELETE: {
-      method: 'DELETE',
-      path: (instanceName) => `/instance/delete/${encodeURIComponent(instanceName)}`,
-    },
-  }),
-  MESSAGE: Object.freeze({
-    SEND_TEXT: {
-      method: 'POST',
-      path: (instanceName) => `/message/sendText/${encodeURIComponent(instanceName)}`,
-    },
-  }),
-  CHAT: Object.freeze({
-    CHECK_WHATSAPP_NUMBERS: {
-      method: 'POST',
-      path: (instanceName) => `/chat/whatsappNumbers/${encodeURIComponent(instanceName)}`,
-    },
-  }),
-});
+const {
+  logNames,
+  localhostIps,
+  defaults,
+  timings,
+  trackedEnvKeys,
+  auditEventTypes,
+  auditStatus,
+  evoEndpoints,
+  evoCommand,
+  config,
+} = require('./constants');
+const {
+  createLogger,
+  safeSaveAuditLog: safeSaveAuditLogHelper,
+  getDailyQuotaFromEnv,
+  minutesToMs,
+  parseMinutesOfDay,
+  timingSafeEquals,
+  normalizeInstanceList,
+  getConnectionState,
+  isConnectedState,
+  isLoggedOutOrDisconnectedState,
+  extractSenderPhone,
+  calculateTypingDelay,
+  isWithinWorkingHours,
+  getSendDelayMs,
+  getAppHeaders,
+  postToApp,
+  createEvoLogPipe,
+  normalizeSqliteEnvUri,
+  promptQrScanInShell,
+} = require('./helper.functions');
+const {
+  callEvoEndpoint,
+  waitForEvolutionApi,
+  isNumberOnWhatsApp,
+  cleanupOtherInstances,
+} = require('./evolution.helpers');
 
 /** @type {import('node:child_process').ChildProcess | null} */
 let evoChild = null;
+let evoSpawnedAtMs = 0;
 let shuttingDown = false;
 let crashRecorded = false;
 const serverStartTime = new Date().toISOString();
@@ -161,203 +68,39 @@ let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
 let loopTimer = null;
 let quotaExhaustedStoppedLoop = false;
-let currentSenderPhone = 'unknown';
+/** @type {string | null} */
+let currentSenderPhone = null;
+/** @type {string | null} */
+let lastKnownSenderPhone = null;
+let lastConnectionState = null;
+let pendingQrRescan = false;
+let lastWorkingHoursState = null;
+let lastLoopPausedForDisconnect = false;
+let consecutiveHealthPostFailures = 0;
+let consecutiveStatusPostFailures = 0;
+const authFailureAuditByIp = new Map();
 let isInstanceReady = false;
 let isRecoveringInstance = false;
 
-/**
- * @param {string} message
- */
-function log(message) {
-  console.log(`[ParentServer ${new Date().toISOString()}] ${message}`);
-}
+const log = createLogger(logNames.server);
 
-/**
- * Safely write an audit entry without allowing DB errors to throw inside catch/exit paths.
- * @param {Record<string, any>} entry
- */
 function safeSaveAuditLog(entry) {
-  try {
-    saveAuditLog(entry);
-  } catch (err) {
-    log(`Audit log write error: ${(err && err.message) || err}`);
-  }
+  safeSaveAuditLogHelper(saveAuditLog, entry, log);
 }
+
 function getQuotaStatus(senderPhone = currentSenderPhone) {
-  const normalizedPhone = senderPhone && String(senderPhone).trim() ? String(senderPhone).trim() : 'unknown';
-  const quota = getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString(), normalizedPhone);
-  return {
-    ...quota,
-    phoneNumber: normalizedPhone,
-  };
+  return getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString(), senderPhone);
 }
 
-/**
- * Parse "HH:MM" into minutes since midnight.
- * @param {string} hhmm
- * @returns {number | null}
- */
-function parseMinutesOfDay(hhmm) {
-  if (typeof hhmm !== 'string') return null;
-  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!match) return null;
-  const hours = Number(match[1]);
-  const minutes = Number(match[2]);
-  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
-  return hours * 60 + minutes;
-}
-
-function isWithinWorkingHours() {
-  const startMin = parseMinutesOfDay(CONFIG.workingHoursStart);
-  const endMin = parseMinutesOfDay(CONFIG.workingHoursEnd);
-  if (startMin === null || endMin === null) return true;
-
-  const now = new Date();
-  const currentMin = now.getHours() * 60 + now.getMinutes();
-
-  if (startMin <= endMin) {
-    return currentMin >= startMin && currentMin <= endMin;
-  }
-  // Overnight window (e.g. 20:00 to 04:00)
-  return currentMin >= startMin || currentMin <= endMin;
-}
-
-function getSendDelayMs() {
-  const minMinutes = Math.min(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
-  const maxMinutes = Math.max(CONFIG.minSendDelayMinutes, CONFIG.maxSendDelayMinutes);
-  const delayMinutes = minMinutes + Math.random() * (maxMinutes - minMinutes);
-  return minutesToMs(delayMinutes);
-}
-
-/**
- * @param {string} a
- * @param {string} b
- */
-function timingSafeEquals(a, b) {
-  const bufA = Buffer.from(String(a));
-  const bufB = Buffer.from(String(b));
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
-
-/**
- * Applies any pending SQLite Prisma migrations from `prisma/sqlite-migrations`
- * to `dbFilePath` (creating the database file if it does not exist).
- * @param {string} dbFilePath
- */
-function ensureSqliteDatabaseMigrated(dbFilePath) {
-  const migrationsDir = path.resolve(__dirname, '../../prisma/sqlite-migrations');
-  if (!fs.existsSync(migrationsDir)) {
-    log(`SQLite migrations directory not found at ${migrationsDir}; skipping auto-migrate.`);
-    return;
-  }
-
-  const migrationDirs = fs
-    .readdirSync(migrationsDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-
-  if (migrationDirs.length === 0) return;
-
-  const sqliteDb = new DatabaseSync(dbFilePath);
-  try {
-    sqliteDb.exec(`
-      CREATE TABLE IF NOT EXISTS "_prisma_migrations" (
-        "id" TEXT PRIMARY KEY NOT NULL,
-        "checksum" TEXT NOT NULL,
-        "finished_at" DATETIME,
-        "migration_name" TEXT NOT NULL,
-        "logs" TEXT,
-        "rolled_back_at" DATETIME,
-        "started_at" DATETIME NOT NULL DEFAULT current_timestamp,
-        "applied_steps_count" INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-
-    const existingInstance = sqliteDb
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'Instance'")
-      .get();
-
-    const appliedRows = sqliteDb.prepare('SELECT migration_name FROM "_prisma_migrations"').all();
-    const appliedNames = new Set(appliedRows.map((row) => row.migration_name));
-
-    for (const dirName of migrationDirs) {
-      if (appliedNames.has(dirName)) continue;
-      // If DB already has tables from a manual setup without _prisma_migrations, avoid re-running init
-      if (existingInstance && appliedNames.size === 0 && dirName.endsWith('_init')) {
-        continue;
-      }
-
-      const sqlPath = path.join(migrationsDir, dirName, 'migration.sql');
-      if (!fs.existsSync(sqlPath)) continue;
-
-      const sql = fs.readFileSync(sqlPath, 'utf8');
-      const checksum = crypto.createHash('sha256').update(sql).digest('hex');
-
-      sqliteDb.exec('BEGIN');
-      try {
-        sqliteDb.exec(sql);
-        sqliteDb
-          .prepare(
-            `INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "applied_steps_count")
-             VALUES (?, ?, current_timestamp, ?, 1)`,
-          )
-          .run(crypto.randomUUID(), checksum, dirName);
-        sqliteDb.exec('COMMIT');
-        log(`Applied SQLite migration: ${dirName}`);
-      } catch (err) {
-        sqliteDb.exec('ROLLBACK');
-        throw err;
-      }
-    }
-  } finally {
-    sqliteDb.close();
-  }
-}
-
-/**
- * Resolves relative SQLite `file:` URIs against `baseDir` on disk so packaged
- * executables (`pkg`) do not resolve them inside the read-only snapshot, and
- * ensures the database file and its migrations exist.
- * @param {Record<string, string | undefined>} envObj
- * @param {string} [baseDir]
- */
-function normalizeSqliteEnvUri(envObj, baseDir = process.cwd()) {
-  const provider = String(envObj.DATABASE_PROVIDER || '').toLowerCase();
-  if (provider !== 'sqlite') {
-    return;
-  }
-
-  const defaultEvoDbPath = path.resolve(baseDir, 'data', 'driver.internal.sqlite');
-  const uri = envObj.DATABASE_CONNECTION_URI || `file:${defaultEvoDbPath}`;
-  if (typeof uri !== 'string' || !uri.startsWith('file:')) {
-    return;
-  }
-
-  const withoutProtocol = uri.slice('file:'.length);
-  const queryIndex = withoutProtocol.indexOf('?');
-  const rawPath = queryIndex >= 0 ? withoutProtocol.slice(0, queryIndex) : withoutProtocol;
-  const querySuffix = queryIndex >= 0 ? withoutProtocol.slice(queryIndex) : '';
-
-  if (!rawPath || rawPath === ':memory:') {
-    return;
-  }
-
-  const resolvedPath = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(baseDir, rawPath);
-  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  ensureSqliteDatabaseMigrated(resolvedPath);
-  envObj.DATABASE_CONNECTION_URI = `file:${resolvedPath.replace(/\\/g, '/')}${querySuffix}`;
-}
-
-function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
+function startEvolutionApiProcess(commandSpec = evoCommand) {
   log(
-    `Starting Evolution API on ${CONFIG.evoHost}:${CONFIG.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
+    `Starting ${logNames.evolution} on ${config.evoHost}:${config.evoPort} -> ${commandSpec.cmd} ${commandSpec.args.join(' ')}`,
   );
 
   const childEnv = { ...process.env };
   delete childEnv.PKG_EXECPATH;
-  normalizeSqliteEnvUri(childEnv, process.cwd());
+  normalizeSqliteEnvUri(childEnv, process.cwd(), log);
+  evoSpawnedAtMs = Date.now();
 
   evoChild = spawn(commandSpec.cmd, commandSpec.args, {
     cwd: process.cwd(),
@@ -365,29 +108,43 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
     env: {
       ...childEnv,
       EVO_INTERNAL_MODE: '1',
-      SERVER_PORT: String(CONFIG.evoPort),
+      SERVER_PORT: String(config.evoPort),
     },
     windowsHide: true,
     shell: false,
   });
 
+  safeSaveAuditLog({
+    event_type: auditEventTypes.evoChild,
+    event_id: config.defaultInstanceName,
+    status: auditStatus.started,
+    start_time: new Date(evoSpawnedAtMs).toISOString(),
+    request_payload: { host: config.evoHost, port: config.evoPort, logMode: config.evoLogMode },
+  });
+
   if (evoChild.stdout) {
-    evoChild.stdout.on('data', (chunk) => {
-      process.stdout.write(`[EvoAPI] ${chunk.toString()}`);
-    });
+    evoChild.stdout.on('data', createEvoLogPipe(process.stdout, logNames.evolution, config.evoLogMode));
   }
 
   if (evoChild.stderr) {
     evoChild.stderr.on('data', (chunk) => {
-      process.stderr.write(`[EvoAPI:ERR] ${chunk.toString()}`);
+      process.stderr.write(`[${logNames.evolution}:ERR] ${chunk.toString()}`);
     });
   }
 
   evoChild.on('exit', (code, signal) => {
-    log(`Evolution API process exited (code=${code}, signal=${signal})`);
+    log(`${logNames.evolution} process exited (code=${code}, signal=${signal})`);
+    safeSaveAuditLog({
+      event_type: auditEventTypes.evoChild,
+      event_id: config.defaultInstanceName,
+      status: auditStatus.exited,
+      start_time: evoSpawnedAtMs ? new Date(evoSpawnedAtMs).toISOString() : null,
+      end_time: new Date().toISOString(),
+      response_payload: { code, signal, shuttingDown },
+    });
     if (!shuttingDown) {
       recordCrashAndExit(
-        new Error(`Evolution API process exited unexpectedly (code=${code}, signal=${signal})`),
+        new Error(`${logNames.evolution} process exited unexpectedly (code=${code}, signal=${signal})`),
         code || 1,
         { source: 'evoChild', code, signal },
       );
@@ -396,190 +153,48 @@ function startEvolutionApiProcess(commandSpec = EVO_COMMAND) {
 }
 
 /**
- * Call a route entry from EVO_ENDPOINTS
- * @param {{ method: string, path: (...args: any[]) => string }} endpointDef
- * @param {{ params?: any[], query?: Record<string, string>, body?: any, timeoutMs?: number }} [options]
- */
-async function callEvoEndpoint(endpointDef, options = {}) {
-  const { params = [], query, body, timeoutMs = 15000 } = options;
-  let route = endpointDef.path(...params);
-
-  if (query && Object.keys(query).length > 0) {
-    const qs = new URLSearchParams(query).toString();
-    route += `?${qs}`;
-  }
-
-  const url = `${EVO_BASE_URL}${route}`;
-
-  const response = await fetch(url, {
-    method: endpointDef.method,
-    headers: {
-      'Content-Type': 'application/json',
-      apikey: CONFIG.evoApiKey,
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
-  const rawText = await response.text();
-  let parsed = null;
-  try {
-    parsed = rawText ? JSON.parse(rawText) : null;
-  } catch {
-    parsed = rawText;
-  }
-
-  if (!response.ok) {
-    /** @type {Error & { status?: number, details?: any }} */
-    const err = new Error(
-      `Evolution API ${endpointDef.method} ${route} failed (${response.status}): ${JSON.stringify(parsed)}`,
-    );
-    err.status = response.status;
-    err.details = parsed;
-    throw err;
-  }
-
-  return parsed;
-}
-
-async function waitForEvolutionApi(maxAttempts = 60, intervalMs = 1000) {
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.FETCH_ALL, { timeoutMs: 3000 });
-      log('Evolution API is up and responding.');
-      return;
-    } catch {
-      if (attempt === maxAttempts) {
-        throw new Error(`Timed out waiting for Evolution API at ${EVO_BASE_URL}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
-    }
-  }
-}
-
-function normalizeInstanceList(raw) {
-  return Array.isArray(raw) ? raw : [];
-}
-
-function getConnectionState(payload) {
-  return payload?.instance?.state || payload?.state || null;
-}
-
-function isConnectedState(state) {
-  const normalized = String(state || '').toLowerCase();
-  return normalized === 'open' || normalized === 'connected';
-}
-
-function isLoggedOutOrDisconnectedState(state) {
-  const normalized = String(state || '').toLowerCase();
-  return (
-    normalized === 'close' ||
-    normalized === 'closed' ||
-    normalized === 'logout' ||
-    normalized === 'loggedout' ||
-    normalized === 'logged_out' ||
-    normalized === 'disconnected' ||
-    normalized === 'unpaired'
-  );
-}
-
-/**
- * Extract sender phone digits from a fetchInstances item (ownerJid or number).
- * @param {any} item
- * @returns {string}
- */
-function extractSenderPhone(item) {
-  const raw = item?.ownerJid || item?.number || '';
-  if (typeof raw !== 'string' || !raw.trim()) return 'unknown';
-  return raw.split('@')[0].trim();
-}
-
-/**
- * Normalize phone input to digits for Evolution API number checks/sends.
- * @param {string | number} rawNumber
- * @returns {string}
- */
-function sanitizePhoneNumber(rawNumber) {
-  return String(rawNumber || '')
-    .replace(/[^\d]/g, '')
-    .trim();
-}
-
-/**
- * Check if a phone number exists on WhatsApp via Evolution API.
- * @param {string | number} rawNumber
- * @param {string} [instanceName]
- * @returns {Promise<{ exists: boolean, cleanedNumber: string, jid?: string }>}
- */
-async function isNumberOnWhatsApp(rawNumber, instanceName = CONFIG.defaultInstanceName) {
-  const cleanedNumber = sanitizePhoneNumber(rawNumber);
-  if (!cleanedNumber) {
-    return { exists: false, cleanedNumber: '' };
-  }
-
-  const result = await callEvoEndpoint(EVO_ENDPOINTS.CHAT.CHECK_WHATSAPP_NUMBERS, {
-    params: [instanceName],
-    body: { numbers: [cleanedNumber] },
-    timeoutMs: 10000,
-  });
-
-  const list = Array.isArray(result)
-    ? result
-    : Array.isArray(result?.data)
-      ? result.data
-      : Array.isArray(result?.numbers)
-        ? result.numbers
-        : [];
-
-  const match = list[0] || null;
-  const exists = Boolean(match && (match.exists === true || match.isRegistered === true || match.jid || match.wuid));
-
-  return {
-    exists,
-    cleanedNumber,
-    jid: match?.jid || match?.wuid,
-  };
-}
-
-/**
- * @param {string} instanceName
- * @param {boolean} isRescan
- */
-function promptQrScanInShell(instanceName, isRescan) {
-  if (isRescan) {
-    log(
-      `Instance "${instanceName}" is logged out / not connected. Please scan the QR code printed above in WhatsApp to continue.`,
-    );
-  } else {
-    log(`Instance "${instanceName}" created. Please scan the QR code printed above in WhatsApp.`);
-  }
-}
-
-/**
  * Request a fresh QR code for an existing or logged-out instance so the user can scan and resume.
  * @param {string} [instanceName]
  * @param {string} [reason]
  */
-async function requestQrReconnection(instanceName = CONFIG.defaultInstanceName, reason = 'logout') {
+async function requestQrReconnection(instanceName = config.defaultInstanceName, reason = 'logout') {
   if (shuttingDown || isRecoveringInstance) return false;
   isRecoveringInstance = true;
   isInstanceReady = false;
-  currentSenderPhone = 'unknown';
+  const previousPhone = currentSenderPhone || lastKnownSenderPhone;
+  currentSenderPhone = null;
+  pendingQrRescan = true;
 
   const startedAt = new Date().toISOString();
   log(`Instance "${instanceName}" entered "${reason}" state. Requesting fresh QR code for rescan...`);
 
+  safeSaveAuditLog({
+    event_type: auditEventTypes.connection,
+    event_id: instanceName,
+    status: auditStatus.logout,
+    start_time: startedAt,
+    request_payload: { instanceName, reason, sender_phone: null, previous_phone: previousPhone },
+  });
+
   try {
-    await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECT, {
+    await callEvoEndpoint(evoEndpoints.instance.connect, {
       params: [instanceName],
     });
-    promptQrScanInShell(instanceName, true);
+    safeSaveAuditLog({
+      event_type: auditEventTypes.connection,
+      event_id: instanceName,
+      status: auditStatus.qrRequested,
+      start_time: startedAt,
+      end_time: new Date().toISOString(),
+      request_payload: { action: 'connect', instanceName, reason, previous_phone: previousPhone },
+    });
+    promptQrScanInShell(instanceName, true, log);
     return true;
   } catch (connectErr) {
     log(`Connect request for "${instanceName}" failed (${connectErr.message}). Recreating instance for QR scan...`);
 
     try {
-      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.DELETE, {
+      await callEvoEndpoint(evoEndpoints.instance.delete, {
         params: [instanceName],
       });
     } catch {
@@ -587,24 +202,32 @@ async function requestQrReconnection(instanceName = CONFIG.defaultInstanceName, 
     }
 
     try {
-      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CREATE, {
+      await callEvoEndpoint(evoEndpoints.instance.create, {
         body: {
           instanceName,
           qrcode: true,
-          integration: 'WHATSAPP-BAILEYS',
+          integration: defaults.evoIntegration,
         },
       });
-      promptQrScanInShell(instanceName, true);
+      safeSaveAuditLog({
+        event_type: auditEventTypes.instanceManagement,
+        event_id: instanceName,
+        status: auditStatus.recreated,
+        start_time: startedAt,
+        end_time: new Date().toISOString(),
+        request_payload: { action: 'recreate_for_qr', instanceName, reason, previous_phone: previousPhone },
+      });
+      promptQrScanInShell(instanceName, true, log);
       return true;
     } catch (createErr) {
       log(`Failed to recreate instance "${instanceName}" for QR rescan: ${createErr.message}`);
       safeSaveAuditLog({
-        event_type: AUDIT_EVENT_TYPES.SERVER,
+        event_type: auditEventTypes.server,
         event_id: instanceName,
-        status: AUDIT_STATUS.FAILED,
+        status: auditStatus.failed,
         start_time: startedAt,
         end_time: new Date().toISOString(),
-        request_payload: { action: 'qr_reconnection', instanceName, reason },
+        request_payload: { action: 'qr_reconnection', instanceName, reason, previous_phone: previousPhone },
         response_payload: { error: createErr.message, connectError: connectErr.message },
       });
       return false;
@@ -614,75 +237,44 @@ async function requestQrReconnection(instanceName = CONFIG.defaultInstanceName, 
   }
 }
 
-/**
- * Logout and delete any existing instances whose name does not match `targetInstanceName`.
- * @param {any[]} instances
- * @param {string} targetInstanceName
- */
-async function cleanupOtherInstances(instances, targetInstanceName) {
-  for (const entry of instances) {
-    const existingName = entry?.name;
-    if (!existingName || existingName === targetInstanceName) {
-      continue;
-    }
-
-    log(`Instance "${existingName}" does not match target "${targetInstanceName}". Logging out and deleting...`);
-
-    try {
-      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.LOGOUT, {
-        params: [existingName],
-      });
-    } catch (err) {
-      log(`Logout note for "${existingName}": ${err.message}`);
-    }
-
-    try {
-      await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.DELETE, {
-        params: [existingName],
-      });
-    } catch (err) {
-      log(`Delete note for "${existingName}": ${err.message}`);
-    }
-  }
-}
-
-async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceName) {
+async function bootstrapWhatsAppInstance(instanceName = config.defaultInstanceName) {
   log(`Checking existing WhatsApp instances for target "${instanceName}"...`);
-  const rawInstances = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.FETCH_ALL);
+  const rawInstances = await callEvoEndpoint(evoEndpoints.instance.fetchAll);
   const list = normalizeInstanceList(rawInstances);
 
-  await cleanupOtherInstances(list, instanceName);
+  await cleanupOtherInstances(list, instanceName, log, safeSaveAuditLog);
 
   const matchingEntry = list.find((entry) => entry?.name === instanceName) || null;
 
   if (!matchingEntry) {
     isInstanceReady = false;
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
-    await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CREATE, {
+    await callEvoEndpoint(evoEndpoints.instance.create, {
       body: {
         instanceName,
         qrcode: true,
-        integration: 'WHATSAPP-BAILEYS',
+        integration: defaults.evoIntegration,
       },
     });
 
-    promptQrScanInShell(instanceName, false);
+    promptQrScanInShell(instanceName, false, log);
     return;
   }
 
   const activeName = matchingEntry.name;
   const phone = extractSenderPhone(matchingEntry);
-  if (phone !== 'unknown') {
+  if (phone) {
     currentSenderPhone = phone;
+    lastKnownSenderPhone = phone;
   }
 
   log(`Target instance "${activeName}" found. Checking connection state...`);
 
-  await new Promise((resolve) => setTimeout(resolve, 2500));
+  await new Promise((resolve) => setTimeout(resolve, timings.evoStartupSettleDelayMs));
 
   let statePayload = null;
   try {
-    statePayload = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECTION_STATE, {
+    statePayload = await callEvoEndpoint(evoEndpoints.instance.connectionState, {
       params: [activeName],
     });
   } catch (err) {
@@ -707,21 +299,36 @@ async function bootstrapWhatsAppInstance(instanceName = CONFIG.defaultInstanceNa
  * @param {string} [instanceName]
  * @param {{ autoRecover?: boolean }} [options]
  */
-async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, options = {}) {
-  const { autoRecover = true } = options;
+async function getInstanceHealth(instanceName = config.defaultInstanceName, options = {}) {
+  const { autoRecover = true, source = 'poll' } = options;
   let connectionState = 'error';
 
   try {
-    const rawInstances = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.FETCH_ALL, {
-      timeoutMs: 5000,
+    const rawInstances = await callEvoEndpoint(evoEndpoints.instance.fetchAll, {
+      timeoutMs: timings.evoHealthCheckTimeoutMs,
     });
     const list = normalizeInstanceList(rawInstances);
     const matching = list.find((entry) => entry?.name === instanceName) || null;
 
     if (!matching) {
-      currentSenderPhone = 'unknown';
+      currentSenderPhone = null;
       connectionState = 'logout';
       isInstanceReady = false;
+      if (lastConnectionState !== connectionState) {
+        safeSaveAuditLog({
+          event_type: auditEventTypes.connection,
+          event_id: instanceName,
+          status: auditStatus.transition,
+          request_payload: {
+            from: lastConnectionState,
+            to: connectionState,
+            source,
+            sender_phone: null,
+            previous_phone: lastKnownSenderPhone,
+          },
+        });
+        lastConnectionState = connectionState;
+      }
       if (autoRecover) {
         await requestQrReconnection(instanceName, 'instance_missing');
       }
@@ -732,27 +339,77 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, opti
     }
 
     const phone = extractSenderPhone(matching);
-    const statePayload = await callEvoEndpoint(EVO_ENDPOINTS.INSTANCE.CONNECTION_STATE, {
+    const statePayload = await callEvoEndpoint(evoEndpoints.instance.connectionState, {
       params: [instanceName],
-      timeoutMs: 5000,
+      timeoutMs: timings.evoHealthCheckTimeoutMs,
     });
     connectionState = getConnectionState(statePayload) || matching?.connectionStatus || 'unknown';
 
+    if (lastConnectionState !== connectionState) {
+      safeSaveAuditLog({
+        event_type: auditEventTypes.connection,
+        event_id: instanceName,
+        status: auditStatus.transition,
+        request_payload: {
+          from: lastConnectionState,
+          to: connectionState,
+          source,
+          sender_phone: phone || currentSenderPhone,
+          previous_phone: lastKnownSenderPhone,
+        },
+      });
+      lastConnectionState = connectionState;
+    }
+
     if (isConnectedState(connectionState)) {
       const previousPhone = currentSenderPhone;
-      if (phone !== 'unknown') {
+      if (phone) {
         currentSenderPhone = phone;
+        if (lastKnownSenderPhone && lastKnownSenderPhone !== phone) {
+          safeSaveAuditLog({
+            event_type: auditEventTypes.connection,
+            event_id: instanceName,
+            status: auditStatus.phoneChanged,
+            request_payload: {
+              sender_phone: phone,
+              previous_phone: lastKnownSenderPhone,
+              source,
+            },
+          });
+        }
+        lastKnownSenderPhone = phone;
       }
+
+      if (pendingQrRescan) {
+        pendingQrRescan = false;
+        safeSaveAuditLog({
+          event_type: auditEventTypes.connection,
+          event_id: instanceName,
+          status: auditStatus.qrRescanned,
+          request_payload: {
+            sender_phone: currentSenderPhone,
+            previous_phone: lastKnownSenderPhone,
+            source,
+          },
+        });
+      }
+
       if (!isInstanceReady || previousPhone !== currentSenderPhone) {
         log(
           `Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Evaluating quota for ${currentSenderPhone}...`,
         );
-        if (!shuttingDown && quotaExhaustedStoppedLoop && CONFIG.appNotificationUrl) {
+        if (!shuttingDown && quotaExhaustedStoppedLoop && config.appNotificationUrl && currentSenderPhone) {
           const nextQuota = getQuotaStatus(currentSenderPhone);
           if (nextQuota.sentCount < nextQuota.dailyQuota) {
             log(
               `Quota available for ${currentSenderPhone} (${nextQuota.sentCount}/${nextQuota.dailyQuota}). Resuming notification loop...`,
             );
+            safeSaveAuditLog({
+              event_type: auditEventTypes.quota,
+              event_id: currentSenderPhone,
+              status: auditStatus.quotaResumed,
+              request_payload: { phoneNumber: currentSenderPhone, ...nextQuota },
+            });
             quotaExhaustedStoppedLoop = false;
             startNotificationLoop();
           }
@@ -761,7 +418,7 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, opti
       isInstanceReady = true;
     } else if (isLoggedOutOrDisconnectedState(connectionState)) {
       isInstanceReady = false;
-      currentSenderPhone = 'unknown';
+      currentSenderPhone = null;
       if (autoRecover) {
         await requestQrReconnection(instanceName, connectionState);
       }
@@ -779,60 +436,74 @@ async function getInstanceHealth(instanceName = CONFIG.defaultInstanceName, opti
 }
 
 /**
- * Send a JSON POST request to an app webhook endpoint.
- * @param {string} url
- * @param {any} payload
- * @param {number} [timeoutMs]
- */
-async function postToApp(url, payload, timeoutMs = 10000) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-}
-
-/**
  * Push phoneNumber and connectionState to the app health webhook.
  * Also re-enables the notification loop if daily quota is no longer exhausted (new day or quota raised).
  */
 async function pushHealthToApp() {
-  const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: true });
+  const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: true });
 
-  if (!shuttingDown && quotaExhaustedStoppedLoop && CONFIG.appNotificationUrl) {
+  if (!shuttingDown && quotaExhaustedStoppedLoop && config.appNotificationUrl && currentSenderPhone) {
     const quota = getQuotaStatus();
     if (quota.sentCount < quota.dailyQuota) {
       log(`Quota available again (${quota.sentCount}/${quota.dailyQuota}). Restarting notification loop...`);
+      safeSaveAuditLog({
+        event_type: auditEventTypes.quota,
+        event_id: currentSenderPhone,
+        status: auditStatus.quotaResumed,
+        request_payload: { phoneNumber: currentSenderPhone, ...quota },
+      });
       quotaExhaustedStoppedLoop = false;
       startNotificationLoop();
     }
   }
 
-  if (!CONFIG.appHealthUrl) return health;
+  if (!config.appHealthUrl) return health;
 
   try {
-    const res = await postToApp(CONFIG.appHealthUrl, health, 8000);
+    const res = await postToApp(
+      config.appHealthUrl,
+      health,
+      config.appApiKey,
+      currentSenderPhone,
+      timings.appHealthPostTimeoutMs,
+    );
     log(`Pushed health (phone=${health.phoneNumber}, state=${health.connectionState}) -> HTTP ${res.status}`);
+    if (res.ok) {
+      consecutiveHealthPostFailures = 0;
+    } else {
+      consecutiveHealthPostFailures += 1;
+      safeSaveAuditLog({
+        event_type: auditEventTypes.appIntegration,
+        event_id: 'health_post',
+        status: auditStatus.failed,
+        request_payload: { url: config.appHealthUrl, ...health },
+        response_payload: { httpStatus: res.status, consecutiveFailures: consecutiveHealthPostFailures },
+      });
+    }
   } catch (err) {
+    consecutiveHealthPostFailures += 1;
     log(`Failed to push health to app: ${err.message}`);
+    safeSaveAuditLog({
+      event_type: auditEventTypes.appIntegration,
+      event_id: 'health_post',
+      status: auditStatus.failed,
+      request_payload: { url: config.appHealthUrl, ...health },
+      response_payload: { error: err.message, consecutiveFailures: consecutiveHealthPostFailures },
+    });
   }
 
   return health;
 }
 
 function startHealthReporter() {
-  if (!CONFIG.appHealthUrl) {
+  if (!config.appHealthUrl) {
     log('APP_HEALTH_URL not set; periodic health push is disabled.');
     return;
   }
   if (healthTimer) clearInterval(healthTimer);
 
-  const intervalMs = minutesToMs(CONFIG.healthIntervalMinute);
-  log(`Starting health reporter every ${CONFIG.healthIntervalMinute}m -> ${CONFIG.appHealthUrl}`);
+  const intervalMs = minutesToMs(config.healthIntervalMinute);
+  log(`Starting health reporter every ${config.healthIntervalMinute}m -> ${config.appHealthUrl}`);
   pushHealthToApp();
   healthTimer = setInterval(() => {
     if (!shuttingDown) {
@@ -846,17 +517,22 @@ function startHealthReporter() {
  * Expected response: { phone_number, text, notifications_id, notifications_persons_id } (or wrapped in .data).
  */
 async function requestSingleNotificationFromApp() {
-  const res = await fetch(CONFIG.appNotificationUrl, {
+  const res = await fetch(config.appNotificationUrl, {
     method: 'GET',
-    headers: {
-      ...(CONFIG.appApiKey ? { 'x-api-key': CONFIG.appApiKey } : {}),
-    },
-    signal: AbortSignal.timeout(10000),
+    headers: getAppHeaders(config.appApiKey, currentSenderPhone),
+    signal: AbortSignal.timeout(timings.appNotificationGetTimeoutMs),
   });
 
   log(`Requested notification from app -> HTTP ${res.status}`);
 
   if (!res.ok) {
+    safeSaveAuditLog({
+      event_type: auditEventTypes.appIntegration,
+      event_id: 'notification_get',
+      status: auditStatus.failed,
+      request_payload: { url: config.appNotificationUrl },
+      response_payload: { httpStatus: res.status },
+    });
     throw new Error(`Notification GET failed with HTTP ${res.status}`);
   }
 
@@ -883,17 +559,43 @@ async function requestSingleNotificationFromApp() {
 }
 
 /**
- * Send message result (sent or failed) to CONFIG.appUrl.
- * @param {{ notifications_id: any, notifications_persons_id: any, status: 'sent' | 'failed', error?: string }} payload
+ * Send message result (sent or failed) to config.appNotificationUrl.
+ * @param {{ notifications_id: any, notifications_persons_id: any, sent_at: string, status: 'sent' | 'failed', reason?: string, error?: string }} payload
  */
 async function reportNotificationStatusToApp(payload) {
-  if (!CONFIG.appUrl) return;
+  if (!config.appNotificationUrl) return;
 
   try {
-    const res = await postToApp(CONFIG.appUrl, payload, 10000);
+    const res = await postToApp(
+      config.appNotificationUrl,
+      payload,
+      config.appApiKey,
+      currentSenderPhone,
+      timings.appStatusPostTimeoutMs,
+    );
     log(`Reported status "${payload.status}" to app -> HTTP ${res.status}`);
+    if (res.ok) {
+      consecutiveStatusPostFailures = 0;
+    } else {
+      consecutiveStatusPostFailures += 1;
+      safeSaveAuditLog({
+        event_type: auditEventTypes.appIntegration,
+        event_id: payload.notifications_id ?? 'status_post',
+        status: auditStatus.failed,
+        request_payload: { url: config.appNotificationUrl, ...payload },
+        response_payload: { httpStatus: res.status, consecutiveFailures: consecutiveStatusPostFailures },
+      });
+    }
   } catch (err) {
+    consecutiveStatusPostFailures += 1;
     log(`Failed to report status to app: ${err.message}`);
+    safeSaveAuditLog({
+      event_type: auditEventTypes.appIntegration,
+      event_id: payload.notifications_id ?? 'status_post',
+      status: auditStatus.failed,
+      request_payload: { url: config.appNotificationUrl, ...payload },
+      response_payload: { error: err.message, consecutiveFailures: consecutiveStatusPostFailures },
+    });
   }
 }
 
@@ -909,12 +611,12 @@ async function recordFailedNotification({
   requestPayload,
   extraResponse = {},
 }) {
-  const previousFailures = getPreviousFailedAudits(notification.notifications_id);
+  const previousFailures = getPreviousFailedAudits(notification.notifications_id, defaults.previousFailuresLimit);
 
   saveNotificationLog({
     notifications_id: notification.notifications_id,
     notifications_persons_id: notification.notifications_persons_id,
-    sender_phone_number: currentSenderPhone,
+    sender_phone_number: currentSenderPhone || 'unknown',
     recipient_phone_number: notification.number,
     status: 'failed',
     error: reason,
@@ -939,7 +641,9 @@ async function recordFailedNotification({
   await reportNotificationStatusToApp({
     notifications_id: notification.notifications_id,
     notifications_persons_id: notification.notifications_persons_id,
+    sent_at: endTime,
     status: 'failed',
+    reason,
     error: reason,
   });
 }
@@ -967,18 +671,57 @@ function stopNotificationLoopForQuota(quota, phoneNumber = currentSenderPhone) {
   log(
     `Daily quota reached for phone ${phoneNumber} (${quota.sentCount}/${quota.dailyQuota}). Stopping notification loop & delays; health checks remain active.`,
   );
+  safeSaveAuditLog({
+    event_type: auditEventTypes.quota,
+    event_id: phoneNumber,
+    status: auditStatus.quotaReached,
+    request_payload: { phoneNumber, ...quota },
+  });
 }
 
 async function runNotificationPullCycle() {
   if (shuttingDown || quotaExhaustedStoppedLoop) return;
 
-  const idleWaitMs = minutesToMs(CONFIG.pollIntervalMinutes);
-  const nextSendDelayMs = getSendDelayMs();
+  const idleWaitMs = minutesToMs(config.pollIntervalMinutes);
+  const nextSendDelayMs = getSendDelayMs(config.minSendDelayMinutes, config.maxSendDelayMinutes);
 
   try {
-    if (!CONFIG.appNotificationUrl) {
+    if (!config.appNotificationUrl) {
       scheduleNextLoopTick(idleWaitMs);
       return;
+    }
+
+    const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: true });
+    if (!isConnectedState(health.connectionState) || !currentSenderPhone) {
+      if (!lastLoopPausedForDisconnect) {
+        safeSaveAuditLog({
+          event_type: auditEventTypes.loop,
+          event_id: config.defaultInstanceName,
+          status: auditStatus.paused,
+          request_payload: {
+            reason: 'disconnected',
+            connectionState: health.connectionState,
+            sender_phone: currentSenderPhone,
+            previous_phone: lastKnownSenderPhone,
+          },
+        });
+        lastLoopPausedForDisconnect = true;
+      }
+      log(
+        `WhatsApp instance "${config.defaultInstanceName}" not ready (state=${health.connectionState}, sender=${currentSenderPhone}). Pausing sends; checking again in ${config.pollIntervalMinutes}m.`,
+      );
+      scheduleNextLoopTick(idleWaitMs);
+      return;
+    }
+
+    if (lastLoopPausedForDisconnect) {
+      lastLoopPausedForDisconnect = false;
+      safeSaveAuditLog({
+        event_type: auditEventTypes.loop,
+        event_id: config.defaultInstanceName,
+        status: auditStatus.resumed,
+        request_payload: { reason: 'connected', sender_phone: currentSenderPhone },
+      });
     }
 
     const quota = getQuotaStatus();
@@ -987,18 +730,28 @@ async function runNotificationPullCycle() {
       return;
     }
 
-    if (!isWithinWorkingHours()) {
-      log(
-        `Outside working hours (${CONFIG.workingHoursStart} - ${CONFIG.workingHoursEnd}). Waiting ${CONFIG.pollIntervalMinutes}m.`,
-      );
-      scheduleNextLoopTick(idleWaitMs);
-      return;
+    const withinWorkingHours = isWithinWorkingHours(
+      config.workingHoursStart,
+      config.workingHoursEnd,
+      timings.maxTypingDelayMs,
+    );
+    if (lastWorkingHoursState !== withinWorkingHours) {
+      safeSaveAuditLog({
+        event_type: auditEventTypes.loop,
+        event_id: 'working_hours',
+        status: withinWorkingHours ? auditStatus.resumed : auditStatus.paused,
+        request_payload: {
+          withinWorkingHours,
+          workingHoursStart: config.workingHoursStart,
+          workingHoursEnd: config.workingHoursEnd,
+        },
+      });
+      lastWorkingHoursState = withinWorkingHours;
     }
 
-    const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: true });
-    if (!isConnectedState(health.connectionState)) {
+    if (!withinWorkingHours) {
       log(
-        `WhatsApp instance "${CONFIG.defaultInstanceName}" state is "${health.connectionState}". Pausing sends until QR scan completes; checking again in ${CONFIG.pollIntervalMinutes}m.`,
+        `Outside working hours (${config.workingHoursStart} - ${config.workingHoursEnd}). Waiting ${config.pollIntervalMinutes}m.`,
       );
       scheduleNextLoopTick(idleWaitMs);
       return;
@@ -1006,7 +759,7 @@ async function runNotificationPullCycle() {
 
     const notification = await requestSingleNotificationFromApp();
     if (!notification) {
-      log(`No pending notification returned. Checking again in ${CONFIG.pollIntervalMinutes}m.`);
+      log(`No pending notification returned. Checking again in ${config.pollIntervalMinutes}m.`);
       scheduleNextLoopTick(idleWaitMs);
       return;
     }
@@ -1017,7 +770,7 @@ async function runNotificationPullCycle() {
     const startTime = new Date().toISOString();
     const requestPayload = {
       source: 'pull_loop',
-      instanceName: CONFIG.defaultInstanceName,
+      instanceName: config.defaultInstanceName,
       sender_phone_number: currentSenderPhone,
       recipient_phone_number: notification.number,
       notifications_id: notification.notifications_id,
@@ -1026,7 +779,7 @@ async function runNotificationPullCycle() {
     };
 
     try {
-      const check = await isNumberOnWhatsApp(notification.number, CONFIG.defaultInstanceName);
+      const check = await isNumberOnWhatsApp(notification.number, config.defaultInstanceName);
       if (!check.exists) {
         const reason = `Number ${notification.number} is not registered on WhatsApp`;
         log(reason);
@@ -1041,11 +794,13 @@ async function runNotificationPullCycle() {
           extraResponse: { whatsappCheck: check },
         });
       } else {
-        const evoResult = await callEvoEndpoint(EVO_ENDPOINTS.MESSAGE.SEND_TEXT, {
-          params: [CONFIG.defaultInstanceName],
+        const typingDelayMs = calculateTypingDelay(notification.text);
+        const evoResult = await callEvoEndpoint(evoEndpoints.message.sendText, {
+          params: [config.defaultInstanceName],
           body: {
             number: check.cleanedNumber,
             text: notification.text,
+            delay: typingDelayMs,
           },
         });
 
@@ -1084,6 +839,7 @@ async function runNotificationPullCycle() {
         await reportNotificationStatusToApp({
           notifications_id: notification.notifications_id,
           notifications_persons_id: notification.notifications_persons_id,
+          sent_at: endTime,
           status: 'sent',
         });
 
@@ -1116,36 +872,95 @@ async function runNotificationPullCycle() {
 }
 
 function startNotificationLoop() {
-  if (!CONFIG.appNotificationUrl) {
+  if (!config.appNotificationUrl) {
     log('APP_NOTIFICATION_URL not set; automatic notification pull loop is disabled.');
     return;
   }
-  const quota = getQuotaStatus();
-  if (quota.sentCount >= quota.dailyQuota) {
-    stopNotificationLoopForQuota(quota);
-    return;
+  if (currentSenderPhone) {
+    const quota = getQuotaStatus();
+    if (quota.sentCount >= quota.dailyQuota) {
+      stopNotificationLoopForQuota(quota);
+      return;
+    }
   }
   quotaExhaustedStoppedLoop = false;
-  const initialDelayMs = getSendDelayMs();
+  const initialDelayMs = getSendDelayMs(config.minSendDelayMinutes, config.maxSendDelayMinutes);
   log(
-    `Starting notification loop (working hours ${CONFIG.workingHoursStart}-${CONFIG.workingHoursEnd}, delay ${CONFIG.minSendDelayMinutes}-${CONFIG.maxSendDelayMinutes}m). First check in ${Math.round(initialDelayMs / 1000)}s.`,
+    `Starting notification loop (working hours ${config.workingHoursStart}-${config.workingHoursEnd}, delay ${config.minSendDelayMinutes}-${config.maxSendDelayMinutes}m). First check in ${Math.round(initialDelayMs / 1000)}s.`,
   );
   scheduleNextLoopTick(initialDelayMs);
 }
 
+async function handleEvoWebhook(body) {
+  const event = String(body?.event || '')
+    .toLowerCase()
+    .replace(/_/g, '.');
+  const instance = body?.instance;
+  if (instance !== config.defaultInstanceName) return;
+
+  if (event === 'connection.update') {
+    const { state, statusReason } = body.data || {};
+    if (isConnectedState(state)) {
+      await getInstanceHealth(instance, { autoRecover: false, source: 'webhook' });
+      return;
+    }
+    if (statusReason === 401 || (isLoggedOutOrDisconnectedState(state) && state !== 'close')) {
+      const verified = await getInstanceHealth(instance, { autoRecover: false, source: 'webhook' });
+      if (!isConnectedState(verified.connectionState)) {
+        await requestQrReconnection(instance, `webhook_${state}_${statusReason ?? ''}`);
+        pushHealthToApp().catch(() => {});
+      }
+    }
+  } else if (event === 'logout.instance') {
+    const verified = await getInstanceHealth(instance, { autoRecover: false, source: 'webhook' });
+    if (!isConnectedState(verified.connectionState)) {
+      await requestQrReconnection(instance, event);
+      pushHealthToApp().catch(() => {});
+    }
+  }
+}
+
 function startExpressDriver() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: defaults.jsonBodyLimit }));
+
+  app.post('/api/driver/evo-webhook', (req, res) => {
+    const ip = req.socket.remoteAddress || '';
+    const isLocal = localhostIps.includes(ip);
+    if (
+      !isLocal ||
+      !config.evoWebhookToken ||
+      !timingSafeEquals(String(req.query.token || ''), config.evoWebhookToken)
+    ) {
+      return res.status(401).json({ error: 'Unauthorized' });
+    }
+    res.status(200).json({ ok: true });
+    handleEvoWebhook(req.body).catch((err) => log(`evo-webhook error: ${err.message}`));
+  });
 
   // Middleware: verify incoming API key
   app.use((req, res, next) => {
-    if (!CONFIG.driverApiKey) {
+    if (!config.driverApiKey) {
       return res.status(500).json({ error: 'DRIVER_API_KEY is not configured' });
     }
 
     const headerKey = req.header('x-api-key') || (req.header('authorization') || '').replace(/^Bearer\s+/i, '').trim();
 
-    if (!headerKey || !timingSafeEquals(headerKey, CONFIG.driverApiKey)) {
+    if (!headerKey || !timingSafeEquals(headerKey, config.driverApiKey)) {
+      const ip = req.socket.remoteAddress || 'unknown';
+      const nowMs = Date.now();
+      const rec = authFailureAuditByIp.get(ip) || { count: 0, lastAuditAt: 0 };
+      rec.count += 1;
+      if (rec.count >= 3 && nowMs - rec.lastAuditAt >= timings.authFailAuditWindowMs) {
+        rec.lastAuditAt = nowMs;
+        safeSaveAuditLog({
+          event_type: auditEventTypes.driverApi,
+          event_id: ip,
+          status: auditStatus.unauthorized,
+          request_payload: { ip, path: req.originalUrl, method: req.method, count: rec.count },
+        });
+      }
+      authFailureAuditByIp.set(ip, rec);
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
@@ -1154,7 +969,7 @@ function startExpressDriver() {
 
   // Health API: returns phoneNumber and connectionState
   app.get('/api/driver/health', async (_req, res) => {
-    const health = await getInstanceHealth(CONFIG.defaultInstanceName, { autoRecover: false });
+    const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: false });
     return res.status(200).json({
       success: true,
       ...health,
@@ -1191,8 +1006,8 @@ function startExpressDriver() {
     });
   });
 
-  app.listen(CONFIG.driverPort, () => {
-    log(`Express driver server listening on port ${CONFIG.driverPort}`);
+  app.listen(config.driverPort, () => {
+    log(`Express driver server listening on port ${config.driverPort}`);
   });
 }
 
@@ -1203,7 +1018,7 @@ function clearTimersAndChild() {
   loopTimer = null;
 
   if (evoChild && !evoChild.killed) {
-    log('Terminating Evolution API child process...');
+    log(`Terminating ${logNames.evolution} child process...`);
     evoChild.kill('SIGTERM');
   }
 }
@@ -1226,15 +1041,15 @@ function recordCrashAndExit(err, exitCode = 1, extraRequest = {}) {
   clearTimersAndChild();
 
   safeSaveAuditLog({
-    event_type: AUDIT_EVENT_TYPES.SERVER,
+    event_type: auditEventTypes.server,
     event_id: null,
-    status: AUDIT_STATUS.CRASHED,
+    status: auditStatus.crashed,
     start_time: serverStartTime,
     end_time: new Date().toISOString(),
     request_payload: {
       pid: process.pid,
-      driverPort: CONFIG.driverPort,
-      defaultInstanceName: CONFIG.defaultInstanceName,
+      driverPort: config.driverPort,
+      defaultInstanceName: config.defaultInstanceName,
       ...extraRequest,
     },
     response_payload: {
@@ -1244,7 +1059,7 @@ function recordCrashAndExit(err, exitCode = 1, extraRequest = {}) {
   });
 
   closeSqliteDatabase();
-  setTimeout(() => process.exit(exitCode), 300);
+  setTimeout(() => process.exit(exitCode), timings.shutdownExitDelayMs);
 }
 
 /**
@@ -1259,14 +1074,14 @@ function cleanupAndExit(code = 0) {
 
   if (!crashRecorded) {
     safeSaveAuditLog({
-      event_type: AUDIT_EVENT_TYPES.SERVER,
+      event_type: auditEventTypes.server,
       event_id: null,
-      status: AUDIT_STATUS.STOPPED,
+      status: auditStatus.stopped,
       start_time: serverStartTime,
       end_time: new Date().toISOString(),
       request_payload: {
         pid: process.pid,
-        driverPort: CONFIG.driverPort,
+        driverPort: config.driverPort,
         exitCode: code,
       },
       response_payload: {
@@ -1276,7 +1091,7 @@ function cleanupAndExit(code = 0) {
   }
 
   closeSqliteDatabase();
-  setTimeout(() => process.exit(code), 300);
+  setTimeout(() => process.exit(code), timings.shutdownExitDelayMs);
 }
 
 process.on('SIGINT', () => cleanupAndExit(0));
@@ -1291,30 +1106,45 @@ process.on('unhandledRejection', (reason) =>
 (async () => {
   try {
     initSqliteDatabase({
-      dbPath: CONFIG.sqliteDbPath,
-      trackedEnvKeys: TRACKED_ENV_KEYS,
+      dbPath: config.sqliteDbPath,
+      trackedEnvKeys: trackedEnvKeys,
       onLog: log,
     });
 
+    if (parseMinutesOfDay(config.workingHoursStart) === null || parseMinutesOfDay(config.workingHoursEnd) === null) {
+      log(
+        `Invalid workingHoursStart/END ("${config.workingHoursStart}" - "${config.workingHoursEnd}"); working hours check will default to always open.`,
+      );
+      safeSaveAuditLog({
+        event_type: auditEventTypes.config,
+        event_id: 'working_hours',
+        status: auditStatus.invalid,
+        request_payload: {
+          workingHoursStart: config.workingHoursStart,
+          workingHoursEnd: config.workingHoursEnd,
+        },
+      });
+    }
+
     safeSaveAuditLog({
-      event_type: AUDIT_EVENT_TYPES.SERVER,
+      event_type: auditEventTypes.server,
       event_id: null,
-      status: AUDIT_STATUS.STARTED,
+      status: auditStatus.started,
       start_time: serverStartTime,
       end_time: null,
       request_payload: {
         pid: process.pid,
-        driverPort: CONFIG.driverPort,
-        evoHost: CONFIG.evoHost,
-        evoPort: CONFIG.evoPort,
-        defaultInstanceName: CONFIG.defaultInstanceName,
+        driverPort: config.driverPort,
+        evoHost: config.evoHost,
+        evoPort: config.evoPort,
+        defaultInstanceName: config.defaultInstanceName,
       },
       response_payload: null,
     });
 
-    startEvolutionApiProcess(EVO_COMMAND);
-    await waitForEvolutionApi();
-    await bootstrapWhatsAppInstance(CONFIG.defaultInstanceName);
+    startEvolutionApiProcess(evoCommand);
+    await waitForEvolutionApi(evoSpawnedAtMs, log, safeSaveAuditLog);
+    await bootstrapWhatsAppInstance(config.defaultInstanceName);
     startExpressDriver();
     startHealthReporter();
     startNotificationLoop();
@@ -1325,11 +1155,11 @@ process.on('unhandledRejection', (reason) =>
 })();
 
 module.exports = {
-  CONFIG,
-  AUDIT_EVENT_TYPES,
-  AUDIT_STATUS,
-  EVO_COMMAND,
-  EVO_ENDPOINTS,
+  config,
+  auditEventTypes,
+  auditStatus,
+  evoCommand,
+  evoEndpoints,
   startEvolutionApiProcess,
   callEvoEndpoint,
   waitForEvolutionApi,
