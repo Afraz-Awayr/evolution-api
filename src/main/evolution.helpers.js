@@ -1,12 +1,4 @@
-const {
-  logNames,
-  timings,
-  auditEventTypes,
-  auditStatus,
-  evoEndpoints,
-  config,
-  evoBaseUrl,
-} = require('./constants');
+const { logNames, timings, auditEventTypes, auditStatus, evoEndpoints, config, evoBaseUrl } = require('./constants');
 const { callEvoEndpointRequest, sanitizePhoneNumber } = require('./helper.functions');
 
 function callEvoEndpoint(endpointDef, options = {}) {
@@ -116,9 +108,112 @@ async function cleanupOtherInstances(instances, targetInstanceName, onLog, onAud
   }
 }
 
+/**
+ * Fetch all linked devices for the currently connected instance and attempt to
+ * unlink every companion device other than the primary phone (device 0) and this session.
+ * @param {string} [instanceName]
+ * @param {(msg: string) => void} [onLog]
+ * @param {(entry: Record<string, any>) => void} [onAudit]
+ */
+async function unlinkOtherDevices(instanceName = config.defaultInstanceName, onLog = () => {}, onAudit = () => {}) {
+  const summary = {
+    totalFound: 0,
+    attempted: 0,
+    removed: [],
+    failed: [],
+  };
+
+  let response;
+  try {
+    response = await callEvoEndpoint(evoEndpoints.baileys.getUSyncDevicesWithDetails, {
+      params: [instanceName],
+      body: {},
+    });
+  } catch (err) {
+    onLog(`Could not fetch linked devices for "${instanceName}": ${err.message}`);
+    return summary;
+  }
+
+  const devices = Array.isArray(response) ? response : response?.devices;
+  if (!Array.isArray(devices)) {
+    return summary;
+  }
+
+  summary.totalFound = devices.length;
+  const targets = devices.filter((device) => device.jid && !device.isPrimaryDevice && !device.isCurrentDevice);
+
+  if (targets.length === 0) {
+    onLog(`No other linked companion devices found for "${instanceName}".`);
+    return summary;
+  }
+
+  onLog(`Found ${targets.length} other linked device(s) for "${instanceName}". Attempting to unlink...`);
+
+  for (const device of targets) {
+    summary.attempted += 1;
+    try {
+      const result = await callEvoEndpoint(evoEndpoints.baileys.removeLinkedDevice, {
+        params: [instanceName],
+        body: { deviceJid: device.jid },
+      });
+      if (result?.success) {
+        summary.removed.push(device.jid);
+        onLog(`Unlinked device ${device.jid}.`);
+      } else {
+        summary.failed.push({ jid: device.jid, error: result?.message || 'Rejected by WhatsApp' });
+        onLog(`Could not unlink device ${device.jid}: ${result?.message || 'Rejected by WhatsApp'}`);
+      }
+    } catch (err) {
+      summary.failed.push({ jid: device.jid, error: err.message });
+      onLog(`Failed to unlink device ${device.jid}: ${err.message}`);
+    }
+  }
+
+  onAudit({
+    event_type: auditEventTypes.instanceManagement,
+    event_id: instanceName,
+    status: summary.failed.length === 0 ? auditStatus.deleted : auditStatus.failed,
+    request_payload: { action: 'unlink_other_devices', instanceName },
+    response_payload: summary,
+  });
+
+  return summary;
+}
+
+/**
+ * Fetch linked devices for `senderPhone` via `/baileys/getUSyncDevices/:instanceName`.
+ * @param {string} [instanceName]
+ * @param {string | null} [senderPhone]
+ * @param {(msg: string) => void} [onLog]
+ * @returns {Promise<{ count: number, devices: any[] } | null>}
+ */
+async function getLinkedDevicesCount(instanceName = config.defaultInstanceName, senderPhone = null, onLog = () => {}) {
+  if (!senderPhone) return null;
+
+  try {
+    const devices = await callEvoEndpoint(evoEndpoints.baileys.getUSyncDevices, {
+      params: [instanceName],
+      body: {
+        jids: [`${senderPhone}@s.whatsapp.net`],
+        useCache: false,
+        ignoreZeroDevices: false,
+      },
+    });
+    if (!Array.isArray(devices)) {
+      return null;
+    }
+    return { count: devices.length, devices };
+  } catch (err) {
+    onLog(`Could not check linked devices for "${instanceName}": ${err.message}`);
+    return null;
+  }
+}
+
 module.exports = {
   callEvoEndpoint,
   waitForEvolutionApi,
   isNumberOnWhatsApp,
   cleanupOtherInstances,
+  unlinkOtherDevices,
+  getLinkedDevicesCount,
 };

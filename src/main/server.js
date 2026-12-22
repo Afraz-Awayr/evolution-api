@@ -55,6 +55,7 @@ const {
   waitForEvolutionApi,
   isNumberOnWhatsApp,
   cleanupOtherInstances,
+  getLinkedDevicesCount,
 } = require('./evolution.helpers');
 
 /** @type {import('node:child_process').ChildProcess | null} */
@@ -66,7 +67,13 @@ const serverStartTime = new Date().toISOString();
 /** @type {NodeJS.Timeout | null} */
 let healthTimer = null;
 /** @type {NodeJS.Timeout | null} */
+let stateWatchTimer = null;
+let isWatchingState = false;
+/** @type {NodeJS.Timeout | null} */
 let loopTimer = null;
+/** @type {NodeJS.Timeout | null} */
+let deviceCheckTimer = null;
+let hasOtherLinkedDevices = false;
 let quotaExhaustedStoppedLoop = false;
 /** @type {string | null} */
 let currentSenderPhone = null;
@@ -248,6 +255,7 @@ async function bootstrapWhatsAppInstance(instanceName = config.defaultInstanceNa
 
   if (!matchingEntry) {
     isInstanceReady = false;
+    pendingQrRescan = true;
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
     await callEvoEndpoint(evoEndpoints.instance.create, {
       body: {
@@ -362,6 +370,7 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
     }
 
     if (isConnectedState(connectionState)) {
+      const wasReady = isInstanceReady;
       const previousPhone = currentSenderPhone;
       if (phone) {
         currentSenderPhone = phone;
@@ -380,7 +389,7 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
         lastKnownSenderPhone = phone;
       }
 
-      if (pendingQrRescan) {
+      if (pendingQrRescan && currentSenderPhone) {
         pendingQrRescan = false;
         safeSaveAuditLog({
           event_type: auditEventTypes.connection,
@@ -394,36 +403,60 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
         });
       }
 
-      if (!isInstanceReady || previousPhone !== currentSenderPhone) {
+      isInstanceReady = Boolean(currentSenderPhone);
+
+      if (isInstanceReady && (!wasReady || previousPhone !== currentSenderPhone)) {
         log(
-          `Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Evaluating quota for ${currentSenderPhone}...`,
+          `Instance "${instanceName}" is connected (phone=${currentSenderPhone}). Checking linked devices and quota...`,
         );
-        if (!shuttingDown && quotaExhaustedStoppedLoop && config.appNotificationUrl && currentSenderPhone) {
-          const nextQuota = getQuotaStatus(currentSenderPhone);
-          if (nextQuota.sentCount < nextQuota.dailyQuota) {
-            log(
-              `Quota available for ${currentSenderPhone} (${nextQuota.sentCount}/${nextQuota.dailyQuota}). Resuming notification loop...`,
-            );
-            safeSaveAuditLog({
-              event_type: auditEventTypes.quota,
-              event_id: currentSenderPhone,
-              status: auditStatus.quotaResumed,
-              request_payload: { phoneNumber: currentSenderPhone, ...nextQuota },
-            });
-            quotaExhaustedStoppedLoop = false;
-            startNotificationLoop();
+        if (lastLoopPausedForDisconnect) {
+          lastLoopPausedForDisconnect = false;
+          safeSaveAuditLog({
+            event_type: auditEventTypes.loop,
+            event_id: instanceName,
+            status: auditStatus.resumed,
+            request_payload: { reason: 'connected', sender_phone: currentSenderPhone },
+          });
+        }
+        if (!shuttingDown && config.appHealthUrl) {
+          sendHealthToApp({ phoneNumber: currentSenderPhone, connectionState }).catch(() => {});
+        }
+        if (!shuttingDown && config.appNotificationUrl) {
+          const devicesOk = await checkLinkedDevicesAndSync(instanceName);
+          if (devicesOk) {
+            const nextQuota = getQuotaStatus(currentSenderPhone);
+            if (nextQuota.sentCount < nextQuota.dailyQuota) {
+              if (quotaExhaustedStoppedLoop) {
+                log(
+                  `Quota available for ${currentSenderPhone} (${nextQuota.sentCount}/${nextQuota.dailyQuota}). Resuming notification loop...`,
+                );
+                safeSaveAuditLog({
+                  event_type: auditEventTypes.quota,
+                  event_id: currentSenderPhone,
+                  status: auditStatus.quotaResumed,
+                  request_payload: { phoneNumber: currentSenderPhone, ...nextQuota },
+                });
+                quotaExhaustedStoppedLoop = false;
+              }
+              if (!loopTimer) {
+                startNotificationLoop();
+              }
+            } else {
+              stopNotificationLoopForQuota(nextQuota, currentSenderPhone);
+            }
           }
         }
       }
-      isInstanceReady = true;
     } else if (isLoggedOutOrDisconnectedState(connectionState)) {
       isInstanceReady = false;
       currentSenderPhone = null;
+      stopNotificationLoopForDisconnect(connectionState);
       if (autoRecover) {
         await requestQrReconnection(instanceName, connectionState);
       }
     } else {
       isInstanceReady = false;
+      stopNotificationLoopForDisconnect(connectionState);
     }
   } catch {
     connectionState = 'error';
@@ -435,29 +468,14 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
   };
 }
 
-/**
- * Push phoneNumber and connectionState to the app health webhook.
- * Also re-enables the notification loop if daily quota is no longer exhausted (new day or quota raised).
- */
-async function pushHealthToApp() {
-  const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: true });
-
-  if (!shuttingDown && quotaExhaustedStoppedLoop && config.appNotificationUrl && currentSenderPhone) {
-    const quota = getQuotaStatus();
-    if (quota.sentCount < quota.dailyQuota) {
-      log(`Quota available again (${quota.sentCount}/${quota.dailyQuota}). Restarting notification loop...`);
-      safeSaveAuditLog({
-        event_type: auditEventTypes.quota,
-        event_id: currentSenderPhone,
-        status: auditStatus.quotaResumed,
-        request_payload: { phoneNumber: currentSenderPhone, ...quota },
-      });
-      quotaExhaustedStoppedLoop = false;
-      startNotificationLoop();
-    }
-  }
-
+async function sendHealthToApp(health) {
   if (!config.appHealthUrl) return health;
+  if (!isInstanceReady || !currentSenderPhone || !isConnectedState(health?.connectionState)) {
+    log(
+      `Skipping health push to app because instance is not connected and ready (state=${health?.connectionState}, sender=${currentSenderPhone}).`,
+    );
+    return health;
+  }
 
   try {
     const res = await postToApp(
@@ -495,6 +513,15 @@ async function pushHealthToApp() {
   return health;
 }
 
+/**
+ * Push phoneNumber and connectionState to the app health webhook only when connected and ready.
+ * Also re-enables the notification loop if daily quota is no longer exhausted (new day or quota raised).
+ */
+async function pushHealthToApp() {
+  const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: true });
+  return sendHealthToApp(health);
+}
+
 function startHealthReporter() {
   if (!config.appHealthUrl) {
     log('APP_HEALTH_URL not set; startup health push is disabled.');
@@ -504,9 +531,35 @@ function startHealthReporter() {
     clearInterval(healthTimer);
     healthTimer = null;
   }
+  if (!isInstanceReady || !currentSenderPhone) {
+    log('WhatsApp instance is not connected and ready; deferring health push until connected.');
+    return;
+  }
 
   log(`Sending one-time startup health push -> ${config.appHealthUrl}`);
   pushHealthToApp();
+}
+
+/**
+ * Poll only the local Evolution API connection state every 5s so logout/QR scans
+ * are detected quickly even when Evolution webhooks are disabled.
+ * Does NOT call the external app while disconnected.
+ */
+function startInstanceStateWatcher(intervalMs = 5000) {
+  if (stateWatchTimer) {
+    clearInterval(stateWatchTimer);
+    stateWatchTimer = null;
+  }
+  stateWatchTimer = setInterval(async () => {
+    if (shuttingDown || isWatchingState || isRecoveringInstance) return;
+    isWatchingState = true;
+    try {
+      await getInstanceHealth(config.defaultInstanceName, { autoRecover: true, source: 'watcher' });
+    } finally {
+      isWatchingState = false;
+    }
+  }, intervalMs);
+  log(`Started local instance state watcher (interval=${intervalMs / 1000}s).`);
 }
 
 /**
@@ -657,11 +710,111 @@ async function recordFailedNotification({
  * @param {number} ms
  */
 function scheduleNextLoopTick(ms) {
-  if (shuttingDown || quotaExhaustedStoppedLoop) return;
+  if (shuttingDown || quotaExhaustedStoppedLoop || hasOtherLinkedDevices) return;
   if (loopTimer) clearTimeout(loopTimer);
   loopTimer = setTimeout(() => {
     runNotificationPullCycle();
   }, ms);
+}
+
+function clearDeviceCheckTimer() {
+  if (deviceCheckTimer) {
+    clearTimeout(deviceCheckTimer);
+    deviceCheckTimer = null;
+  }
+}
+
+function scheduleNextDeviceCheck(instanceName = config.defaultInstanceName) {
+  clearDeviceCheckTimer();
+  if (shuttingDown || !isInstanceReady || !currentSenderPhone) return;
+  const intervalMs = minutesToMs(config.deviceCheckIntervalMinutes);
+  deviceCheckTimer = setTimeout(() => {
+    checkLinkedDevicesAndSync(instanceName);
+  }, intervalMs);
+}
+
+/**
+ * Checks `/baileys/getUSyncDevices/:instanceName`.
+ * If more than 1 device is returned (primary phone + others), pauses notification GET API calls
+ * and schedules another check in `DEVICE_CHECK_INTERVAL_MINUTES`.
+ * Returns true if safe to run notifications, false otherwise.
+ */
+async function checkLinkedDevicesAndSync(instanceName = config.defaultInstanceName) {
+  if (!isInstanceReady || !currentSenderPhone) return false;
+
+  const result = await getLinkedDevicesCount(instanceName, currentSenderPhone, log);
+  if (!result) {
+    scheduleNextDeviceCheck(instanceName);
+    return !hasOtherLinkedDevices;
+  }
+
+  if (result.count > 1) {
+    const wasAlreadyPaused = hasOtherLinkedDevices;
+    hasOtherLinkedDevices = true;
+    if (loopTimer) {
+      clearTimeout(loopTimer);
+      loopTimer = null;
+    }
+    log(
+      `You need to logout from other devices for the driver to work (${result.count} devices detected). Pausing notifications; re-checking in ${config.deviceCheckIntervalMinutes}m.`,
+    );
+    if (!wasAlreadyPaused) {
+      safeSaveAuditLog({
+        event_type: auditEventTypes.loop,
+        event_id: instanceName,
+        status: auditStatus.paused,
+        request_payload: {
+          reason: 'other_devices_linked',
+          deviceCount: result.count,
+          sender_phone: currentSenderPhone,
+        },
+      });
+    }
+    scheduleNextDeviceCheck(instanceName);
+    return false;
+  }
+
+  clearDeviceCheckTimer();
+  if (hasOtherLinkedDevices) {
+    hasOtherLinkedDevices = false;
+    log('Only 1 device is linked now. Resuming notification loop...');
+    safeSaveAuditLog({
+      event_type: auditEventTypes.loop,
+      event_id: instanceName,
+      status: auditStatus.resumed,
+      request_payload: { reason: 'single_device_only', sender_phone: currentSenderPhone },
+    });
+    if (!shuttingDown && config.appNotificationUrl && !loopTimer) {
+      startNotificationLoop();
+    }
+  }
+  return true;
+}
+
+function stopNotificationLoopForDisconnect(connectionState = 'disconnected') {
+  clearDeviceCheckTimer();
+  hasOtherLinkedDevices = false;
+  if (loopTimer) {
+    clearTimeout(loopTimer);
+    loopTimer = null;
+  }
+  if (!lastLoopPausedForDisconnect) {
+    safeSaveAuditLog({
+      event_type: auditEventTypes.loop,
+      event_id: config.defaultInstanceName,
+      status: auditStatus.paused,
+      request_payload: {
+        reason: 'disconnected',
+        connectionState,
+        sender_phone: currentSenderPhone,
+        previous_phone: lastKnownSenderPhone,
+      },
+    });
+    lastLoopPausedForDisconnect = true;
+    log(
+      `WhatsApp instance "${config.defaultInstanceName}" not ready (state=${connectionState}). Stopping notification loop until connected.`,
+    );
+  }
 }
 
 /**
@@ -685,7 +838,7 @@ function stopNotificationLoopForQuota(quota, phoneNumber = currentSenderPhone) {
 }
 
 async function runNotificationPullCycle() {
-  if (shuttingDown || quotaExhaustedStoppedLoop) return;
+  if (shuttingDown || quotaExhaustedStoppedLoop || hasOtherLinkedDevices) return;
 
   const idleWaitMs = minutesToMs(config.pollIntervalMinutes);
   const nextSendDelayMs = getSendDelayMs(config.minSendDelayMinutes, config.maxSendDelayMinutes);
@@ -698,24 +851,8 @@ async function runNotificationPullCycle() {
 
     const health = await getInstanceHealth(config.defaultInstanceName, { autoRecover: true });
     if (!isConnectedState(health.connectionState) || !currentSenderPhone) {
-      if (!lastLoopPausedForDisconnect) {
-        safeSaveAuditLog({
-          event_type: auditEventTypes.loop,
-          event_id: config.defaultInstanceName,
-          status: auditStatus.paused,
-          request_payload: {
-            reason: 'disconnected',
-            connectionState: health.connectionState,
-            sender_phone: currentSenderPhone,
-            previous_phone: lastKnownSenderPhone,
-          },
-        });
-        lastLoopPausedForDisconnect = true;
-      }
-      log(
-        `WhatsApp instance "${config.defaultInstanceName}" not ready (state=${health.connectionState}, sender=${currentSenderPhone}). Pausing sends; checking again in ${config.pollIntervalMinutes}m.`,
-      );
-      scheduleNextLoopTick(idleWaitMs);
+      isInstanceReady = false;
+      stopNotificationLoopForDisconnect(health.connectionState);
       return;
     }
 
@@ -759,6 +896,11 @@ async function runNotificationPullCycle() {
         `Outside working hours (${config.workingHoursStart} - ${config.workingHoursEnd}). Waiting ${config.pollIntervalMinutes}m.`,
       );
       scheduleNextLoopTick(idleWaitMs);
+      return;
+    }
+
+    const devicesOk = await checkLinkedDevicesAndSync(config.defaultInstanceName);
+    if (!devicesOk) {
       return;
     }
 
@@ -890,6 +1032,14 @@ function startNotificationLoop() {
     log('APP_NOTIFICATION_URL not set; automatic notification pull loop is disabled.');
     return;
   }
+  if (!isInstanceReady || !currentSenderPhone) {
+    log('WhatsApp instance is not connected and ready; deferring notification loop until connected.');
+    return;
+  }
+  if (hasOtherLinkedDevices) {
+    log('You need to logout from other devices for the driver to work; notification loop remains paused.');
+    return;
+  }
   if (currentSenderPhone) {
     const quota = getQuotaStatus();
     if (quota.sentCount >= quota.dailyQuota) {
@@ -898,6 +1048,9 @@ function startNotificationLoop() {
     }
   }
   quotaExhaustedStoppedLoop = false;
+  if (loopTimer) {
+    return;
+  }
   const initialDelayMs = getSendDelayMs(config.minSendDelayMinutes, config.maxSendDelayMinutes);
   log(
     `Starting notification loop (working hours ${config.workingHoursStart}-${config.workingHoursEnd}, delay ${config.minSendDelayMinutes}-${config.maxSendDelayMinutes}m). First check in ${Math.round(initialDelayMs / 1000)}s.`,
@@ -922,14 +1075,12 @@ async function handleEvoWebhook(body) {
       const verified = await getInstanceHealth(instance, { autoRecover: false, source: 'webhook' });
       if (!isConnectedState(verified.connectionState)) {
         await requestQrReconnection(instance, `webhook_${state}_${statusReason ?? ''}`);
-        pushHealthToApp().catch(() => {});
       }
     }
   } else if (event === 'logout.instance') {
     const verified = await getInstanceHealth(instance, { autoRecover: false, source: 'webhook' });
     if (!isConnectedState(verified.connectionState)) {
       await requestQrReconnection(instance, event);
-      pushHealthToApp().catch(() => {});
     }
   }
 }
@@ -1027,8 +1178,12 @@ function startExpressDriver() {
 
 function clearTimersAndChild() {
   if (healthTimer) clearInterval(healthTimer);
+  if (stateWatchTimer) clearInterval(stateWatchTimer);
+  if (deviceCheckTimer) clearTimeout(deviceCheckTimer);
   if (loopTimer) clearTimeout(loopTimer);
   healthTimer = null;
+  stateWatchTimer = null;
+  deviceCheckTimer = null;
   loopTimer = null;
 
   if (evoChild && !evoChild.killed) {
@@ -1161,7 +1316,15 @@ process.on('unhandledRejection', (reason) =>
     await bootstrapWhatsAppInstance(config.defaultInstanceName);
     startExpressDriver();
     startHealthReporter();
-    startNotificationLoop();
+    if (isInstanceReady && currentSenderPhone) {
+      const devicesOk = await checkLinkedDevicesAndSync(config.defaultInstanceName);
+      if (devicesOk) {
+        startNotificationLoop();
+      }
+    } else {
+      startNotificationLoop();
+    }
+    startInstanceStateWatcher();
   } catch (err) {
     log(`Fatal startup error: ${(err && err.message) || err}`);
     recordCrashAndExit(err, 1, { trigger: 'startup' });

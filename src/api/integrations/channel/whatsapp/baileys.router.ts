@@ -99,16 +99,16 @@ export class BaileysRouter extends RouterBroker {
 
         res.status(HttpStatus.OK).json(response);
       })
-      .post(this.routerPath('removeLinkedDevice'), ...guards, async (req, res) => {
-        const response = await this.dataValidate<InstanceDto>({
-          request: req,
-          schema: instanceSchema,
-          ClassRef: InstanceDto,
-          execute: (instance) => baileysController.removeLinkedDevice(instance, req.body),
-        });
+        .post(this.routerPath('removeLinkedDevice'), ...guards, async (req, res) => {
+          const response = await this.dataValidate<InstanceDto>({
+            request: req,
+            schema: instanceSchema,
+            ClassRef: InstanceDto,
+            execute: (instance) => baileysController.removeLinkedDevice(instance, req.body),
+          });
 
-        res.status(HttpStatus.OK).json(response);
-      })
+          res.status(HttpStatus.OK).json(response);
+        })
       .post(this.routerPath('getUSyncDevicesWithDetails'), ...guards, async (req, res) => {
         const response = await this.dataValidate<InstanceDto>({
           request: req,

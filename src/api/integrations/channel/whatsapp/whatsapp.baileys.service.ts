@@ -125,6 +125,7 @@ import makeWASocket, {
   prepareWAMessageMedia,
   Product,
   proto,
+  S_WHATSAPP_NET,
   UserFacingSocketConfig,
   WABrowserDescription,
   WAMediaUpload,
@@ -408,7 +409,8 @@ export class BaileysStartupService extends ChannelStartupService {
       qrcodeTerminal.generate(qr, { small: true }, (qrcode) =>
         this.logger.log(
           `\n{ instance: ${this.instance.name} pairingCode: ${this.instance.qrcode.pairingCode}, qrcodeCount: ${this.instance.qrcode.count} }\n` +
-            qrcode,
+            qrcode +
+            '\nWARNING: If this WhatsApp account is connected to any other device, it will be unlinked/logged out from there after scanning this QR code here.\n',
         ),
       );
 
@@ -5207,16 +5209,64 @@ export class BaileysStartupService extends ChannelStartupService {
       throw new Error('WhatsApp is not connected');
     }
 
-    if (deviceJid === ownJid) {
+    const ownDecoded = jidDecode(ownJid);
+    const targetDecoded = jidDecode(deviceJid);
+
+    if (!ownDecoded || !targetDecoded) {
+      throw new Error('Invalid JID provided');
+    }
+
+    const ownDevice = ownDecoded.device ?? 0;
+    const targetDevice = targetDecoded.device ?? 0;
+
+    if (targetDevice === 0) {
+      return {
+        success: false,
+        message: 'Cannot remove primary phone device (device 0)',
+        ownJid,
+        targetJid: deviceJid,
+      };
+    }
+
+    if (targetDecoded.user === ownDecoded.user && targetDevice === ownDevice) {
       throw new Error('Cannot remove the Evolution API device');
     }
 
-    return {
-      success: false,
-      message: 'Removal protocol not yet verified',
-      ownJid,
-      targetJid: deviceJid,
-    };
+    try {
+      const response = await this.client.query({
+        tag: 'iq',
+        attrs: {
+          to: S_WHATSAPP_NET,
+          type: 'set',
+          id: this.client.generateMessageTag(),
+          xmlns: 'md',
+        },
+        content: [
+          {
+            tag: 'remove-companion-device',
+            attrs: {
+              jid: deviceJid,
+              reason: 'user_initiated',
+            },
+          },
+        ],
+      });
+
+      return {
+        success: true,
+        message: 'Remove companion device IQ acknowledged by WhatsApp',
+        ownJid,
+        targetJid: deviceJid,
+        response,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        message: error?.message || 'Failed to remove linked device',
+        ownJid,
+        targetJid: deviceJid,
+      };
+    }
   }
 
   public async baileysGetUSyncDevicesWithDetails() {
@@ -5235,11 +5285,20 @@ export class BaileysStartupService extends ChannelStartupService {
     const accountJid = jidEncode(decoded.user, decoded.server);
 
     const devices = await this.client.getUSyncDevices([accountJid], false, false);
+    const currentDeviceId = decoded.device ?? 0;
 
-    return devices.map((device) => ({
-      ...device,
-      isCurrentDevice: device.device === (decoded.device ?? 0) && device.user === decoded.user,
-      isPrimaryDevice: device.device === 0,
-    }));
+    return {
+      currentDevice: {
+        user: decoded.user,
+        device: currentDeviceId,
+        server: decoded.server,
+        jid: currentJid,
+      },
+      devices: devices.map((device) => ({
+        ...device,
+        isCurrentDevice: device.device === currentDeviceId && device.user === decoded.user,
+        isPrimaryDevice: device.device === 0,
+      })),
+    };
   }
 }

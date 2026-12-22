@@ -48,6 +48,7 @@ const timings = Object.freeze({
   minSendDelayMinutes: 1, // Minimum random wait between sending two notifications
   maxSendDelayMinutes: 3, // Maximum random wait between sending two notifications
   pollIntervalMinutes: 1, // Wait time before retrying when idle, paused, or disconnected
+  deviceCheckIntervalMinutes: 1, // Interval to re-check linked devices when extra devices are detected
   evoWaitMaxAttempts: 60, // Max startup checks before timing out waiting for Evolution API
   evoWaitIntervalMs: 1000, // Pause between startup checks while waiting for Evolution API
   evoHealthCheckTimeoutMs: 5000, // Max wait for Evolution API instance/health check calls
@@ -80,6 +81,7 @@ const trackedEnvKeys = Object.freeze([
   'MIN_SEND_DELAY_MINUTES',
   'MAX_SEND_DELAY_MINUTES',
   'POLL_INTERVAL_MINUTES',
+  'DEVICE_CHECK_INTERVAL_MINUTES',
 ]);
 
 const auditEventTypes = Object.freeze({
@@ -157,6 +159,20 @@ const evoEndpoints = Object.freeze({
       path: (instanceName) => `/chat/whatsappNumbers/${encodeURIComponent(instanceName)}`,
     },
   }),
+  baileys: Object.freeze({
+    getUSyncDevices: {
+      method: 'POST',
+      path: (instanceName) => `/baileys/getUSyncDevices/${encodeURIComponent(instanceName)}`,
+    },
+    getUSyncDevicesWithDetails: {
+      method: 'POST',
+      path: (instanceName) => `/baileys/getUSyncDevicesWithDetails/${encodeURIComponent(instanceName)}`,
+    },
+    removeLinkedDevice: {
+      method: 'POST',
+      path: (instanceName) => `/baileys/removeLinkedDevice/${encodeURIComponent(instanceName)}`,
+    },
+  }),
 });
 
 const evoLogPatterns = Object.freeze({
@@ -191,6 +207,7 @@ const config = Object.freeze({
   minSendDelayMinutes: readPositiveNumber('MIN_SEND_DELAY_MINUTES', timings.minSendDelayMinutes),
   maxSendDelayMinutes: readPositiveNumber('MAX_SEND_DELAY_MINUTES', timings.maxSendDelayMinutes),
   pollIntervalMinutes: readPositiveNumber('POLL_INTERVAL_MINUTES', timings.pollIntervalMinutes),
+  deviceCheckIntervalMinutes: readPositiveNumber('DEVICE_CHECK_INTERVAL_MINUTES', timings.deviceCheckIntervalMinutes),
   sqliteDbPath: process.env.SQLITE_DB_PATH || path.resolve(process.cwd(), 'data', 'driver.sqlite'),
 });
 
