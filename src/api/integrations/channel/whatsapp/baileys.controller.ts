@@ -34,6 +34,12 @@ export class BaileysController {
     return instance.baileysGetUSyncDevices(body?.jids, body?.useCache, body?.ignoreZeroDevices);
   }
 
+  public async getUSyncDevicesWithDetails({ instanceName }: InstanceDto) {
+    const instance = this.waMonitor.waInstances[instanceName];
+
+    return instance.baileysGetUSyncDevicesWithDetails();
+  }
+
   public async generateMessageTag({ instanceName }: InstanceDto) {
     const instance = this.waMonitor.waInstances[instanceName];
 
@@ -56,5 +62,11 @@ export class BaileysController {
     const instance = this.waMonitor.waInstances[instanceName];
 
     return instance.baileysGetAuthState();
+  }
+
+  public async removeLinkedDevice({ instanceName }: InstanceDto, body: any) {
+    const instance = this.waMonitor.waInstances[instanceName];
+
+    return instance.baileysRemoveLinkedDevice(body?.deviceJid);
   }
 }

@@ -497,27 +497,31 @@ async function pushHealthToApp() {
 
 function startHealthReporter() {
   if (!config.appHealthUrl) {
-    log('APP_HEALTH_URL not set; periodic health push is disabled.');
+    log('APP_HEALTH_URL not set; startup health push is disabled.');
     return;
   }
-  if (healthTimer) clearInterval(healthTimer);
+  if (healthTimer) {
+    clearInterval(healthTimer);
+    healthTimer = null;
+  }
 
-  const intervalMs = minutesToMs(config.healthIntervalMinute);
-  log(`Starting health reporter every ${config.healthIntervalMinute}m -> ${config.appHealthUrl}`);
+  log(`Sending one-time startup health push -> ${config.appHealthUrl}`);
   pushHealthToApp();
-  healthTimer = setInterval(() => {
-    if (!shuttingDown) {
-      pushHealthToApp();
-    }
-  }, intervalMs);
 }
 
 /**
  * GET request to appNotificationUrl to fetch 1 pending notification.
+ * Includes the next notification check timestamp considering working hours, quota, and send delay.
  * Expected response: { phone_number, text, notifications_id, notifications_persons_id } (or wrapped in .data).
+ * @param {string | null} nextCheckAt
  */
-async function requestSingleNotificationFromApp() {
-  const res = await fetch(config.appNotificationUrl, {
+async function requestSingleNotificationFromApp(nextCheckAt) {
+  const url = new URL(config.appNotificationUrl);
+  if (nextCheckAt) {
+    url.searchParams.set('next_check_at', nextCheckAt);
+  }
+
+  const res = await fetch(url.toString(), {
     method: 'GET',
     headers: getAppHeaders(config.appApiKey, currentSenderPhone),
     signal: AbortSignal.timeout(timings.appNotificationGetTimeoutMs),
@@ -533,6 +537,7 @@ async function requestSingleNotificationFromApp() {
       request_payload: { url: config.appNotificationUrl },
       response_payload: { httpStatus: res.status },
     });
+
     throw new Error(`Notification GET failed with HTTP ${res.status}`);
   }
 
@@ -757,7 +762,16 @@ async function runNotificationPullCycle() {
       return;
     }
 
-    const notification = await requestSingleNotificationFromApp();
+    const nextCheckWithinWorkingHours = isWithinWorkingHours(
+      config.workingHoursStart,
+      config.workingHoursEnd,
+      nextSendDelayMs + timings.maxTypingDelayMs,
+    );
+
+    const nextDelayMs = quota.remaining > 1 ? (nextCheckWithinWorkingHours ? nextSendDelayMs : idleWaitMs) : null;
+    const nextCheckAt = nextDelayMs !== null ? new Date(Date.now() + nextDelayMs).toISOString() : null;
+
+    const notification = await requestSingleNotificationFromApp(nextCheckAt);
     if (!notification) {
       log(`No pending notification returned. Checking again in ${config.pollIntervalMinutes}m.`);
       scheduleNextLoopTick(idleWaitMs);

@@ -114,6 +114,8 @@ import makeWASocket, {
   isJidGroup,
   isJidNewsletter,
   isPnUser,
+  jidDecode,
+  jidEncode,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
   MessageUpsertType,
@@ -5192,5 +5194,52 @@ export class BaileysStartupService extends ChannelStartupService {
         records: formattedMessages,
       },
     };
+  }
+
+  public async baileysRemoveLinkedDevice(deviceJid: string) {
+    if (!deviceJid) {
+      throw new Error('deviceJid is required');
+    }
+
+    const ownJid = this.client.user?.id;
+
+    if (!ownJid) {
+      throw new Error('WhatsApp is not connected');
+    }
+
+    if (deviceJid === ownJid) {
+      throw new Error('Cannot remove the Evolution API device');
+    }
+
+    return {
+      success: false,
+      message: 'Removal protocol not yet verified',
+      ownJid,
+      targetJid: deviceJid,
+    };
+  }
+
+  public async baileysGetUSyncDevicesWithDetails() {
+    const currentJid = this.client.user?.id;
+
+    if (!currentJid) {
+      throw new Error('WhatsApp is not connected');
+    }
+
+    const decoded = jidDecode(currentJid);
+
+    if (!decoded) {
+      throw new Error('Invalid connected WhatsApp JID');
+    }
+
+    const accountJid = jidEncode(decoded.user, decoded.server);
+
+    const devices = await this.client.getUSyncDevices([accountJid], false, false);
+
+    return devices.map((device) => ({
+      ...device,
+      isCurrentDevice: device.device === (decoded.device ?? 0) && device.user === decoded.user,
+      isPrimaryDevice: device.device === 0,
+    }));
   }
 }
