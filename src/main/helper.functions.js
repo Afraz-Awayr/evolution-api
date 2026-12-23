@@ -336,9 +336,6 @@ function promptQrScanInShell(instanceName, isRescan, onLog = () => {}) {
   } else {
     onLog(`Instance "${instanceName}" created. Please scan the QR code printed above in WhatsApp.`);
   }
-  onLog(
-    'WARNING: If your WhatsApp account is connected to any other device, it will be unlinked/logged out from there after you scan the QR code here.',
-  );
 }
 
 /**

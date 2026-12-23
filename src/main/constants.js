@@ -159,6 +159,12 @@ const evoEndpoints = Object.freeze({
       path: (instanceName) => `/chat/whatsappNumbers/${encodeURIComponent(instanceName)}`,
     },
   }),
+  group: Object.freeze({
+    findGroupInfos: {
+      method: 'GET',
+      path: (instanceName) => `/group/findGroupInfos/${encodeURIComponent(instanceName)}`,
+    },
+  }),
   baileys: Object.freeze({
     getUSyncDevices: {
       method: 'POST',

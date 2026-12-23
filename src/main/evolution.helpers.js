@@ -209,6 +209,108 @@ async function getLinkedDevicesCount(instanceName = config.defaultInstanceName, 
   }
 }
 
+/**
+ * Normalize a group ID into a WhatsApp group JID (`<id>@g.us`).
+ * @param {string} rawGroupId
+ * @returns {string}
+ */
+function normalizeGroupJid(rawGroupId) {
+  const trimmed = String(rawGroupId || '').trim();
+  if (!trimmed) return '';
+  return trimmed.includes('@') ? trimmed : `${trimmed}@g.us`;
+}
+
+/**
+ * Extract phone/user digits from a JID string (ignoring `:device` suffix).
+ * @param {string | undefined | null} jid
+ * @returns {string}
+ */
+function extractJidUser(jid) {
+  if (typeof jid !== 'string' || !jid.trim()) return '';
+  return jid.split('@')[0].split(':')[0].replace(/[^\d]/g, '');
+}
+
+/**
+ * Fetch group info via `/group/findGroupInfos/:instanceName` and verify that
+ * `senderPhone` is a member and has permission to send messages in the group.
+ * @param {string} rawGroupId
+ * @param {string | null} senderPhone
+ * @param {string} [instanceName]
+ */
+async function checkGroupSendPermission(rawGroupId, senderPhone, instanceName = config.defaultInstanceName) {
+  const groupJid = normalizeGroupJid(rawGroupId);
+  if (!groupJid) {
+    return {
+      canSend: false,
+      isMember: false,
+      isAdmin: false,
+      announce: false,
+      groupJid: '',
+      reason: 'Invalid group_id provided',
+    };
+  }
+
+  const normalizedSender = sanitizePhoneNumber(senderPhone);
+  const groupInfo = await callEvoEndpoint(evoEndpoints.group.findGroupInfos, {
+    params: [instanceName],
+    query: { groupJid },
+  });
+
+  if (!groupInfo || !Array.isArray(groupInfo.participants)) {
+    return {
+      canSend: false,
+      isMember: false,
+      isAdmin: false,
+      announce: false,
+      groupJid,
+      reason: `Could not retrieve participants for group ${groupJid}`,
+      groupInfo,
+    };
+  }
+
+  const announce = Boolean(groupInfo.announce);
+  const participant = groupInfo.participants.find((p) => {
+    const idUser = extractJidUser(p?.id);
+    const phoneUser = extractJidUser(p?.phoneNumber);
+    const jidUser = extractJidUser(p?.jid);
+    return normalizedSender && (idUser === normalizedSender || phoneUser === normalizedSender || jidUser === normalizedSender);
+  });
+
+  if (!participant) {
+    return {
+      canSend: false,
+      isMember: false,
+      isAdmin: false,
+      announce,
+      groupJid,
+      subject: groupInfo.subject || null,
+      reason: `Connected number ${senderPhone} is not a participant of group ${groupJid}`,
+    };
+  }
+
+  const isAdmin = participant.admin === 'admin' || participant.admin === 'superadmin';
+  if (announce && !isAdmin) {
+    return {
+      canSend: false,
+      isMember: true,
+      isAdmin: false,
+      announce: true,
+      groupJid,
+      subject: groupInfo.subject || null,
+      reason: `Group "${groupInfo.subject || groupJid}" only allows admins to send messages and ${senderPhone} is not an admin`,
+    };
+  }
+
+  return {
+    canSend: true,
+    isMember: true,
+    isAdmin,
+    announce,
+    groupJid,
+    subject: groupInfo.subject || null,
+  };
+}
+
 module.exports = {
   callEvoEndpoint,
   waitForEvolutionApi,
@@ -216,4 +318,6 @@ module.exports = {
   cleanupOtherInstances,
   unlinkOtherDevices,
   getLinkedDevicesCount,
+  normalizeGroupJid,
+  checkGroupSendPermission,
 };

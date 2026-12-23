@@ -409,8 +409,7 @@ export class BaileysStartupService extends ChannelStartupService {
       qrcodeTerminal.generate(qr, { small: true }, (qrcode) =>
         this.logger.log(
           `\n{ instance: ${this.instance.name} pairingCode: ${this.instance.qrcode.pairingCode}, qrcodeCount: ${this.instance.qrcode.count} }\n` +
-            qrcode +
-            '\nWARNING: If this WhatsApp account is connected to any other device, it will be unlinked/logged out from there after scanning this QR code here.\n',
+            qrcode,
         ),
       );
 

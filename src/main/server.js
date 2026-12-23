@@ -56,6 +56,7 @@ const {
   isNumberOnWhatsApp,
   cleanupOtherInstances,
   getLinkedDevicesCount,
+  checkGroupSendPermission,
 } = require('./evolution.helpers');
 
 /** @type {import('node:child_process').ChildProcess | null} */
@@ -606,10 +607,12 @@ async function requestSingleNotificationFromApp(nextCheckAt) {
 
   if (!parsed || typeof parsed !== 'object') return null;
   const item = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
-  if (!item.phone_number || !item.text) return null;
+  const { group_id, phone_number } = item;
+  if (!item.text || (!group_id && !phone_number)) return null;
 
   return {
-    number: String(item.phone_number),
+    number: phone_number,
+    group_id: group_id,
     text: String(item.text),
     notifications_id: item.notifications_id ?? null,
     notifications_persons_id: item.notifications_persons_id ?? null,
@@ -699,6 +702,7 @@ async function recordFailedNotification({
   await reportNotificationStatusToApp({
     notifications_id: notification.notifications_id,
     notifications_persons_id: notification.notifications_persons_id,
+    ...(notification.group_id ? { group_id: notification.group_id } : {}),
     sent_at: endTime,
     status: 'failed',
     reason,
@@ -929,32 +933,66 @@ async function runNotificationPullCycle() {
       instanceName: config.defaultInstanceName,
       sender_phone_number: currentSenderPhone,
       recipient_phone_number: notification.number,
+      group_id: notification.group_id ?? null,
       notifications_id: notification.notifications_id,
       notifications_persons_id: notification.notifications_persons_id,
       text: notification.text,
     };
 
     try {
-      const check = await isNumberOnWhatsApp(notification.number, config.defaultInstanceName);
-      if (!check.exists) {
-        const reason = `Number ${notification.number} is not registered on WhatsApp`;
-        log(reason);
+      let targetRecipient = null;
+      let preCheckMeta = {};
 
-        await recordFailedNotification({
-          notification,
-          quota: activeQuota,
-          startTime,
-          endTime: new Date().toISOString(),
-          reason,
-          requestPayload,
-          extraResponse: { whatsappCheck: check },
-        });
+      if (notification.group_id) {
+        const perm = await checkGroupSendPermission(
+          notification.group_id,
+          currentSenderPhone,
+          config.defaultInstanceName,
+        );
+        preCheckMeta = { groupPermission: perm };
+        if (!perm.canSend) {
+          const reason = perm.reason || `No permission to send message to group ${notification.group_id}`;
+          log(reason);
+
+          await recordFailedNotification({
+            notification,
+            quota: activeQuota,
+            startTime,
+            endTime: new Date().toISOString(),
+            reason,
+            requestPayload,
+            extraResponse: preCheckMeta,
+          });
+        } else {
+          targetRecipient = perm.groupJid;
+        }
       } else {
+        const check = await isNumberOnWhatsApp(notification.number, config.defaultInstanceName);
+        preCheckMeta = { whatsappCheck: check };
+        if (!check.exists) {
+          const reason = `Number ${notification.number} is not registered on WhatsApp`;
+          log(reason);
+
+          await recordFailedNotification({
+            notification,
+            quota: activeQuota,
+            startTime,
+            endTime: new Date().toISOString(),
+            reason,
+            requestPayload,
+            extraResponse: preCheckMeta,
+          });
+        } else {
+          targetRecipient = check.cleanedNumber;
+        }
+      }
+
+      if (targetRecipient) {
         const typingDelayMs = calculateTypingDelay(notification.text);
         const evoResult = await callEvoEndpoint(evoEndpoints.message.sendText, {
           params: [config.defaultInstanceName],
           body: {
-            number: check.cleanedNumber,
+            number: targetRecipient,
             text: notification.text,
             delay: typingDelayMs,
           },
@@ -967,7 +1005,7 @@ async function runNotificationPullCycle() {
           notifications_id: notification.notifications_id,
           notifications_persons_id: notification.notifications_persons_id,
           sender_phone_number: currentSenderPhone,
-          recipient_phone_number: check.cleanedNumber,
+          recipient_phone_number: targetRecipient,
           status: 'sent',
           dailyQuota: activeQuota.dailyQuota,
           quotaLeft: quotaLeftAfterSend,
@@ -981,20 +1019,22 @@ async function runNotificationPullCycle() {
           end_time: endTime,
           request_payload: {
             ...requestPayload,
-            recipient_phone_number: check.cleanedNumber,
+            recipient_phone_number: targetRecipient,
           },
           response_payload: {
+            ...preCheckMeta,
             evoResult,
             quotaAfterSend: getQuotaStatus(),
           },
         });
 
         const afterQuota = getQuotaStatus();
-        log(`Sent notification to ${check.cleanedNumber}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
+        log(`Sent notification to ${targetRecipient}. Quota: ${afterQuota.sentCount}/${afterQuota.dailyQuota}`);
 
         await reportNotificationStatusToApp({
           notifications_id: notification.notifications_id,
           notifications_persons_id: notification.notifications_persons_id,
+          ...(notification.group_id ? { group_id: targetRecipient } : {}),
           sent_at: endTime,
           status: 'sent',
         });
@@ -1330,16 +1370,3 @@ process.on('unhandledRejection', (reason) =>
     recordCrashAndExit(err, 1, { trigger: 'startup' });
   }
 })();
-
-module.exports = {
-  config,
-  auditEventTypes,
-  auditStatus,
-  evoCommand,
-  evoEndpoints,
-  startEvolutionApiProcess,
-  callEvoEndpoint,
-  waitForEvolutionApi,
-  bootstrapWhatsAppInstance,
-  startExpressDriver,
-};
