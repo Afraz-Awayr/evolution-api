@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { timings, evoLogPatterns } = require('./constants');
@@ -127,9 +128,17 @@ function extractSenderPhone(item) {
  * @returns {string}
  */
 function sanitizePhoneNumber(rawNumber) {
-  return String(rawNumber || '')
+  let digits = String(rawNumber || '')
     .replace(/[^\d]/g, '')
     .trim();
+
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  } else if (digits.length === 11 && digits.startsWith('03')) {
+    digits = `92${digits.slice(1)}`;
+  }
+
+  return digits;
 }
 
 /**
@@ -314,10 +323,10 @@ function normalizeSqliteEnvUri(envObj, baseDir = process.cwd(), onLog = () => {}
  * @param {string | null} senderPhone
  * @param {number} [timeoutMs]
  */
-async function postToApp(url, payload, appApiKey, senderPhone, timeoutMs = 10000) {
+async function postToApp(url, payload, appApiKey, senderPhone, timeoutMs = 10000, extraHeaders = {}) {
   return fetch(url, {
     method: 'POST',
-    headers: getAppHeaders(appApiKey, senderPhone, { 'Content-Type': 'application/json' }),
+    headers: getAppHeaders(appApiKey, senderPhone, { 'Content-Type': 'application/json', ...extraHeaders }),
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -427,6 +436,30 @@ async function callEvoEndpointRequest(
   return parsed;
 }
 
+/**
+ * Collect basic machine/device metadata sent to the app health API.
+ * @param {string} instanceId
+ */
+function getDriverDeviceInfo(instanceId) {
+  let ipAddress = null;
+  const interfaces = os.networkInterfaces();
+  for (const entries of Object.values(interfaces)) {
+    if (!Array.isArray(entries)) continue;
+    const match = entries.find((entry) => entry && entry.family === 'IPv4' && !entry.internal);
+    if (match?.address) {
+      ipAddress = match.address;
+      break;
+    }
+  }
+
+  return {
+    instance_id: instanceId,
+    device_name: os.hostname() || null,
+    device_model: `${os.type()} ${os.release()} (${os.arch()})`,
+    ip_address: ipAddress,
+  };
+}
+
 module.exports = {
   loadDotenvFile,
   createLogger,
@@ -434,6 +467,7 @@ module.exports = {
   callEvoEndpointRequest,
   getDailyQuotaFromEnv,
   getPositiveNumberFromEnv,
+  getDriverDeviceInfo,
   minutesToMs,
   parseMinutesOfDay,
   isMinuteWithinWindow,

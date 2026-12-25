@@ -1,4 +1,14 @@
-const { logNames, timings, auditEventTypes, auditStatus, evoEndpoints, config, evoBaseUrl } = require('./constants');
+const {
+  logNames,
+  timings,
+  auditEventTypes,
+  auditStatus,
+  failureCodes,
+  failureReasons,
+  evoEndpoints,
+  config,
+  evoBaseUrl,
+} = require('./constants');
 const { callEvoEndpointRequest, sanitizePhoneNumber } = require('./helper.functions');
 
 function callEvoEndpoint(endpointDef, options = {}) {
@@ -109,78 +119,6 @@ async function cleanupOtherInstances(instances, targetInstanceName, onLog, onAud
 }
 
 /**
- * Fetch all linked devices for the currently connected instance and attempt to
- * unlink every companion device other than the primary phone (device 0) and this session.
- * @param {string} [instanceName]
- * @param {(msg: string) => void} [onLog]
- * @param {(entry: Record<string, any>) => void} [onAudit]
- */
-async function unlinkOtherDevices(instanceName = config.defaultInstanceName, onLog = () => {}, onAudit = () => {}) {
-  const summary = {
-    totalFound: 0,
-    attempted: 0,
-    removed: [],
-    failed: [],
-  };
-
-  let response;
-  try {
-    response = await callEvoEndpoint(evoEndpoints.baileys.getUSyncDevicesWithDetails, {
-      params: [instanceName],
-      body: {},
-    });
-  } catch (err) {
-    onLog(`Could not fetch linked devices for "${instanceName}": ${err.message}`);
-    return summary;
-  }
-
-  const devices = Array.isArray(response) ? response : response?.devices;
-  if (!Array.isArray(devices)) {
-    return summary;
-  }
-
-  summary.totalFound = devices.length;
-  const targets = devices.filter((device) => device.jid && !device.isPrimaryDevice && !device.isCurrentDevice);
-
-  if (targets.length === 0) {
-    onLog(`No other linked companion devices found for "${instanceName}".`);
-    return summary;
-  }
-
-  onLog(`Found ${targets.length} other linked device(s) for "${instanceName}". Attempting to unlink...`);
-
-  for (const device of targets) {
-    summary.attempted += 1;
-    try {
-      const result = await callEvoEndpoint(evoEndpoints.baileys.removeLinkedDevice, {
-        params: [instanceName],
-        body: { deviceJid: device.jid },
-      });
-      if (result?.success) {
-        summary.removed.push(device.jid);
-        onLog(`Unlinked device ${device.jid}.`);
-      } else {
-        summary.failed.push({ jid: device.jid, error: result?.message || 'Rejected by WhatsApp' });
-        onLog(`Could not unlink device ${device.jid}: ${result?.message || 'Rejected by WhatsApp'}`);
-      }
-    } catch (err) {
-      summary.failed.push({ jid: device.jid, error: err.message });
-      onLog(`Failed to unlink device ${device.jid}: ${err.message}`);
-    }
-  }
-
-  onAudit({
-    event_type: auditEventTypes.instanceManagement,
-    event_id: instanceName,
-    status: summary.failed.length === 0 ? auditStatus.deleted : auditStatus.failed,
-    request_payload: { action: 'unlink_other_devices', instanceName },
-    response_payload: summary,
-  });
-
-  return summary;
-}
-
-/**
  * Fetch linked devices for `senderPhone` via `/baileys/getUSyncDevices/:instanceName`.
  * @param {string} [instanceName]
  * @param {string | null} [senderPhone]
@@ -211,23 +149,17 @@ async function getLinkedDevicesCount(instanceName = config.defaultInstanceName, 
 
 /**
  * Normalize a group ID into a WhatsApp group JID (`<id>@g.us`).
+ * Returns an empty string if the input is empty or uses a non-group JID domain.
  * @param {string} rawGroupId
  * @returns {string}
  */
 function normalizeGroupJid(rawGroupId) {
   const trimmed = String(rawGroupId || '').trim();
   if (!trimmed) return '';
-  return trimmed.includes('@') ? trimmed : `${trimmed}@g.us`;
-}
-
-/**
- * Extract phone/user digits from a JID string (ignoring `:device` suffix).
- * @param {string | undefined | null} jid
- * @returns {string}
- */
-function extractJidUser(jid) {
-  if (typeof jid !== 'string' || !jid.trim()) return '';
-  return jid.split('@')[0].split(':')[0].replace(/[^\d]/g, '');
+  if (trimmed.includes('@')) {
+    return trimmed.endsWith('@g.us') ? trimmed : '';
+  }
+  return `${trimmed}@g.us`;
 }
 
 /**
@@ -246,11 +178,24 @@ async function checkGroupSendPermission(rawGroupId, senderPhone, instanceName = 
       isAdmin: false,
       announce: false,
       groupJid: '',
-      reason: 'Invalid group_id provided',
+      errorCode: failureCodes.invalidGroupId,
+      reason: failureReasons.invalidGroupId,
     };
   }
 
   const normalizedSender = sanitizePhoneNumber(senderPhone);
+  if (!normalizedSender) {
+    return {
+      canSend: false,
+      isMember: false,
+      isAdmin: false,
+      announce: false,
+      groupJid,
+      errorCode: failureCodes.senderPhoneUnavailable,
+      reason: failureReasons.senderPhoneUnavailable,
+    };
+  }
+
   const groupInfo = await callEvoEndpoint(evoEndpoints.group.findGroupInfos, {
     params: [instanceName],
     query: { groupJid },
@@ -263,17 +208,15 @@ async function checkGroupSendPermission(rawGroupId, senderPhone, instanceName = 
       isAdmin: false,
       announce: false,
       groupJid,
-      reason: `Could not retrieve participants for group ${groupJid}`,
-      groupInfo,
+      errorCode: failureCodes.groupParticipantsUnavailable,
+      reason: failureReasons.groupParticipantsUnavailable(groupJid),
     };
   }
 
   const announce = Boolean(groupInfo.announce);
   const participant = groupInfo.participants.find((p) => {
-    const idUser = extractJidUser(p?.id);
-    const phoneUser = extractJidUser(p?.phoneNumber);
-    const jidUser = extractJidUser(p?.jid);
-    return normalizedSender && (idUser === normalizedSender || phoneUser === normalizedSender || jidUser === normalizedSender);
+    const raw = p?.phoneNumber || p?.id || '';
+    return raw.split('@')[0] === normalizedSender;
   });
 
   if (!participant) {
@@ -284,7 +227,8 @@ async function checkGroupSendPermission(rawGroupId, senderPhone, instanceName = 
       announce,
       groupJid,
       subject: groupInfo.subject || null,
-      reason: `Connected number ${senderPhone} is not a participant of group ${groupJid}`,
+      errorCode: failureCodes.notGroupParticipant,
+      reason: failureReasons.notGroupParticipant(senderPhone, groupJid),
     };
   }
 
@@ -297,7 +241,8 @@ async function checkGroupSendPermission(rawGroupId, senderPhone, instanceName = 
       announce: true,
       groupJid,
       subject: groupInfo.subject || null,
-      reason: `Group "${groupInfo.subject || groupJid}" only allows admins to send messages and ${senderPhone} is not an admin`,
+      errorCode: failureCodes.groupAdminOnly,
+      reason: failureReasons.groupAdminOnly(groupInfo.subject || groupJid, senderPhone),
     };
   }
 
@@ -316,7 +261,6 @@ module.exports = {
   waitForEvolutionApi,
   isNumberOnWhatsApp,
   cleanupOtherInstances,
-  unlinkOtherDevices,
   getLinkedDevicesCount,
   normalizeGroupJid,
   checkGroupSendPermission,

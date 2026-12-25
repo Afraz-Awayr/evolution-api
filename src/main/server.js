@@ -25,6 +25,8 @@ const {
   trackedEnvKeys,
   auditEventTypes,
   auditStatus,
+  failureCodes,
+  failureReasons,
   evoEndpoints,
   evoCommand,
   config,
@@ -49,6 +51,7 @@ const {
   createEvoLogPipe,
   normalizeSqliteEnvUri,
   promptQrScanInShell,
+  getDriverDeviceInfo,
 } = require('./helper.functions');
 const {
   callEvoEndpoint,
@@ -76,8 +79,16 @@ let loopTimer = null;
 let deviceCheckTimer = null;
 let hasOtherLinkedDevices = false;
 let quotaExhaustedStoppedLoop = false;
+let quotaState = {
+  dailyQuota: null,
+  consumedQuota: 0,
+  overrideQuota: false,
+  lastSyncedAt: null,
+};
 /** @type {string | null} */
 let currentSenderPhone = null;
+/** @type {string | null} */
+let currentInstanceId = null;
 /** @type {string | null} */
 let lastKnownSenderPhone = null;
 let lastConnectionState = null;
@@ -97,7 +108,63 @@ function safeSaveAuditLog(entry) {
 }
 
 function getQuotaStatus(senderPhone = currentSenderPhone) {
+  if (quotaState.dailyQuota !== null) {
+    const remaining = Math.max(0, quotaState.dailyQuota - quotaState.consumedQuota);
+    return {
+      dailyQuota: quotaState.dailyQuota,
+      sentCount: quotaState.consumedQuota,
+      remaining,
+      overrideQuota: quotaState.overrideQuota,
+      source: 'app',
+    };
+  }
   return getDbQuotaStatus(getDailyQuotaFromEnv(), getTodayDateString(), senderPhone);
+}
+
+function canSendWithQuota(quota) {
+  if (quotaState.overrideQuota === true) return true;
+  return quota.sentCount < quota.dailyQuota;
+}
+
+/**
+ * Update in-memory quota state from an app API response.
+ * Keeps previous values on missing/invalid fields so transient errors never toggle override.
+ * @param {any} rawPayload
+ */
+function applyAppQuotaState(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== 'object') return;
+  const source = rawPayload.data && typeof rawPayload.data === 'object' ? rawPayload.data : rawPayload;
+
+  const hasDaily = source.daily_quota !== undefined && Number.isFinite(Number(source.daily_quota));
+  const hasConsumed = source.consumed_quota !== undefined && Number.isFinite(Number(source.consumed_quota));
+  const hasOverride = typeof source.override_quota === 'boolean';
+
+  if (!hasDaily && !hasConsumed && !hasOverride) return;
+
+  const prevOverride = quotaState.overrideQuota;
+  if (hasDaily) quotaState.dailyQuota = Math.max(0, Math.floor(Number(source.daily_quota)));
+  if (hasConsumed) quotaState.consumedQuota = Math.max(0, Math.floor(Number(source.consumed_quota)));
+  if (hasOverride) quotaState.overrideQuota = source.override_quota;
+  quotaState.lastSyncedAt = new Date().toISOString();
+
+  const effectiveQuota = getQuotaStatus(currentSenderPhone);
+  const allowed = canSendWithQuota(effectiveQuota);
+
+  if (prevOverride && !quotaState.overrideQuota && !allowed) {
+    stopNotificationLoopForQuota(effectiveQuota, currentSenderPhone);
+  } else if (quotaExhaustedStoppedLoop && allowed && isInstanceReady && currentSenderPhone && !hasOtherLinkedDevices) {
+    log(
+      `Quota available from app (sent=${effectiveQuota.sentCount}, daily=${effectiveQuota.dailyQuota}, override=${quotaState.overrideQuota}). Resuming notification loop...`,
+    );
+    quotaExhaustedStoppedLoop = false;
+    if (healthTimer) {
+      clearInterval(healthTimer);
+      healthTimer = null;
+    }
+    if (!loopTimer) {
+      startNotificationLoop();
+    }
+  }
 }
 
 function startEvolutionApiProcess(commandSpec = evoCommand) {
@@ -258,19 +325,21 @@ async function bootstrapWhatsAppInstance(instanceName = config.defaultInstanceNa
     isInstanceReady = false;
     pendingQrRescan = true;
     log(`Instance "${instanceName}" does not exist. Creating "${instanceName}"...`);
-    await callEvoEndpoint(evoEndpoints.instance.create, {
+    const created = await callEvoEndpoint(evoEndpoints.instance.create, {
       body: {
         instanceName,
         qrcode: true,
         integration: defaults.evoIntegration,
       },
     });
+    currentInstanceId = created?.instance?.instanceId || created?.instance?.id || created?.id || null;
 
     promptQrScanInShell(instanceName, false, log);
     return;
   }
 
   const activeName = matchingEntry.name;
+  currentInstanceId = matchingEntry.id || matchingEntry.instanceId || null;
   const phone = extractSenderPhone(matchingEntry);
   if (phone) {
     currentSenderPhone = phone;
@@ -321,6 +390,7 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
 
     if (!matching) {
       currentSenderPhone = null;
+      currentInstanceId = null;
       connectionState = 'logout';
       isInstanceReady = false;
       if (lastConnectionState !== connectionState) {
@@ -347,6 +417,7 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
       };
     }
 
+    currentInstanceId = matching.id || matching.instanceId || currentInstanceId;
     const phone = extractSenderPhone(matching);
     const statePayload = await callEvoEndpoint(evoEndpoints.instance.connectionState, {
       params: [instanceName],
@@ -420,13 +491,13 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
           });
         }
         if (!shuttingDown && config.appHealthUrl) {
-          sendHealthToApp({ phoneNumber: currentSenderPhone, connectionState }).catch(() => {});
+          await sendHealthToApp({ phoneNumber: currentSenderPhone, connectionState });
         }
         if (!shuttingDown && config.appNotificationUrl) {
           const devicesOk = await checkLinkedDevicesAndSync(instanceName);
           if (devicesOk) {
             const nextQuota = getQuotaStatus(currentSenderPhone);
-            if (nextQuota.sentCount < nextQuota.dailyQuota) {
+            if (canSendWithQuota(nextQuota)) {
               if (quotaExhaustedStoppedLoop) {
                 log(
                   `Quota available for ${currentSenderPhone} (${nextQuota.sentCount}/${nextQuota.dailyQuota}). Resuming notification loop...`,
@@ -438,6 +509,10 @@ async function getInstanceHealth(instanceName = config.defaultInstanceName, opti
                   request_payload: { phoneNumber: currentSenderPhone, ...nextQuota },
                 });
                 quotaExhaustedStoppedLoop = false;
+              }
+              if (healthTimer) {
+                clearInterval(healthTimer);
+                healthTimer = null;
               }
               if (!loopTimer) {
                 startNotificationLoop();
@@ -478,24 +553,43 @@ async function sendHealthToApp(health) {
     return health;
   }
 
+  const deviceInfo = getDriverDeviceInfo(currentInstanceId || config.defaultInstanceName);
+  const payload = {
+    device_name: deviceInfo.device_name,
+    device_model: deviceInfo.device_model,
+    ip_address: deviceInfo.ip_address,
+    domain_type: 0,
+    domain_id: 0,
+    status: isConnectedState(health?.connectionState) ? 10 : 0,
+  };
+
   try {
     const res = await postToApp(
       config.appHealthUrl,
-      health,
+      payload,
       config.appApiKey,
       currentSenderPhone,
       timings.appHealthPostTimeoutMs,
+      currentInstanceId ? { 'x-instance-id': currentInstanceId } : {},
     );
     log(`Pushed health (phone=${health.phoneNumber}, state=${health.connectionState}) -> HTTP ${res.status}`);
     if (res.ok) {
       consecutiveHealthPostFailures = 0;
+      const rawText = await res.text();
+      if (rawText) {
+        try {
+          applyAppQuotaState(JSON.parse(rawText));
+        } catch {
+          // Ignore non-JSON health response
+        }
+      }
     } else {
       consecutiveHealthPostFailures += 1;
       safeSaveAuditLog({
         event_type: auditEventTypes.appIntegration,
         event_id: 'health_post',
         status: auditStatus.failed,
-        request_payload: { url: config.appHealthUrl, ...health },
+        request_payload: { url: config.appHealthUrl, ...payload },
         response_payload: { httpStatus: res.status, consecutiveFailures: consecutiveHealthPostFailures },
       });
     }
@@ -506,7 +600,7 @@ async function sendHealthToApp(health) {
       event_type: auditEventTypes.appIntegration,
       event_id: 'health_post',
       status: auditStatus.failed,
-      request_payload: { url: config.appHealthUrl, ...health },
+      request_payload: { url: config.appHealthUrl, ...payload },
       response_payload: { error: err.message, consecutiveFailures: consecutiveHealthPostFailures },
     });
   }
@@ -523,7 +617,7 @@ async function pushHealthToApp() {
   return sendHealthToApp(health);
 }
 
-function startHealthReporter() {
+async function startHealthReporter() {
   if (!config.appHealthUrl) {
     log('APP_HEALTH_URL not set; startup health push is disabled.');
     return;
@@ -538,7 +632,7 @@ function startHealthReporter() {
   }
 
   log(`Sending one-time startup health push -> ${config.appHealthUrl}`);
-  pushHealthToApp();
+  await pushHealthToApp();
 }
 
 /**
@@ -577,11 +671,15 @@ async function requestSingleNotificationFromApp(nextCheckAt) {
 
   const res = await fetch(url.toString(), {
     method: 'GET',
-    headers: getAppHeaders(config.appApiKey, currentSenderPhone),
+    headers: getAppHeaders(
+      config.appApiKey,
+      currentSenderPhone,
+      currentInstanceId ? { 'x-instance-id': currentInstanceId } : {},
+    ),
     signal: AbortSignal.timeout(timings.appNotificationGetTimeoutMs),
   });
 
-  log(`Requested notification from app -> HTTP ${res.status}`);
+  log(`Requested notification (${url}) from app -> HTTP ${res.status}`);
 
   if (!res.ok) {
     safeSaveAuditLog({
@@ -606,6 +704,7 @@ async function requestSingleNotificationFromApp(nextCheckAt) {
   }
 
   if (!parsed || typeof parsed !== 'object') return null;
+  applyAppQuotaState(parsed);
   const item = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
   const { group_id, phone_number } = item;
   if (!item.text || (!group_id && !phone_number)) return null;
@@ -627,12 +726,26 @@ async function reportNotificationStatusToApp(payload) {
   if (!config.appNotificationUrl) return;
 
   try {
+    const appPayload = {
+      notifications_id: payload.notifications_id ?? null,
+      notifications_persons_id: payload.notifications_persons_id ?? null,
+      status: payload.status === 'sent' || payload.status === 10 ? 10 : 0,
+      sent_at: payload.sent_at || new Date().toISOString(),
+      reason: payload.reason ?? payload.error ?? null,
+      group_id: payload.group_id ?? null,
+      ...(payload.receiver_phone_number ? { receiver_phone_number: payload.receiver_phone_number } : {}),
+      ...(payload.not_on_whatsapp !== undefined && typeof payload.not_on_whatsapp === 'boolean'
+        ? { not_on_whatsapp: payload.not_on_whatsapp }
+        : {}),
+      ...(payload.error_code !== undefined && payload.error_code !== null ? { error_code: payload.error_code } : {}),
+    };
     const res = await postToApp(
       config.appNotificationUrl,
-      payload,
+      appPayload,
       config.appApiKey,
       currentSenderPhone,
       timings.appStatusPostTimeoutMs,
+      currentInstanceId ? { 'x-instance-id': currentInstanceId } : {},
     );
     log(`Reported status "${payload.status}" to app -> HTTP ${res.status}`);
     if (res.ok) {
@@ -671,6 +784,8 @@ async function recordFailedNotification({
   reason,
   requestPayload,
   extraResponse = {},
+  notOnWhatsapp = false,
+  errorCode = null,
 }) {
   const previousFailures = getPreviousFailedAudits(notification.notifications_id, defaults.previousFailuresLimit);
 
@@ -702,11 +817,13 @@ async function recordFailedNotification({
   await reportNotificationStatusToApp({
     notifications_id: notification.notifications_id,
     notifications_persons_id: notification.notifications_persons_id,
-    ...(notification.group_id ? { group_id: notification.group_id } : {}),
+    ...(notification.group_id ? { group_id: notification.group_id } : { receiver_phone_number: notification.number }),
     sent_at: endTime,
     status: 'failed',
     reason,
     error: reason,
+    ...(notOnWhatsapp ? { not_on_whatsapp: true } : {}),
+    ...(errorCode !== null && errorCode !== undefined ? { error_code: errorCode } : {}),
   });
 }
 
@@ -798,6 +915,10 @@ async function checkLinkedDevicesAndSync(instanceName = config.defaultInstanceNa
 function stopNotificationLoopForDisconnect(connectionState = 'disconnected') {
   clearDeviceCheckTimer();
   hasOtherLinkedDevices = false;
+  if (healthTimer) {
+    clearInterval(healthTimer);
+    healthTimer = null;
+  }
   if (loopTimer) {
     clearTimeout(loopTimer);
     loopTimer = null;
@@ -833,6 +954,14 @@ function stopNotificationLoopForQuota(quota, phoneNumber = currentSenderPhone) {
   log(
     `Daily quota reached for phone ${phoneNumber} (${quota.sentCount}/${quota.dailyQuota}). Stopping notification loop & delays; health checks remain active.`,
   );
+  if (config.appHealthUrl && !healthTimer) {
+    const intervalMs = minutesToMs(config.healthIntervalMinute);
+    log(`Starting periodic health checks every ${config.healthIntervalMinute}m while notification loop is stopped.`);
+    healthTimer = setInterval(() => {
+      if (shuttingDown || !isInstanceReady || !currentSenderPhone) return;
+      sendHealthToApp({ phoneNumber: currentSenderPhone, connectionState: 'open' }).catch(() => {});
+    }, intervalMs);
+  }
   safeSaveAuditLog({
     event_type: auditEventTypes.quota,
     event_id: phoneNumber,
@@ -871,7 +1000,7 @@ async function runNotificationPullCycle() {
     }
 
     const quota = getQuotaStatus();
-    if (quota.sentCount >= quota.dailyQuota) {
+    if (!canSendWithQuota(quota)) {
       stopNotificationLoopForQuota(quota);
       return;
     }
@@ -951,7 +1080,7 @@ async function runNotificationPullCycle() {
         );
         preCheckMeta = { groupPermission: perm };
         if (!perm.canSend) {
-          const reason = perm.reason || `No permission to send message to group ${notification.group_id}`;
+          const reason = perm.reason || failureReasons.noGroupPermission(notification.group_id);
           log(reason);
 
           await recordFailedNotification({
@@ -962,6 +1091,7 @@ async function runNotificationPullCycle() {
             reason,
             requestPayload,
             extraResponse: preCheckMeta,
+            errorCode: perm.errorCode || failureCodes.noGroupPermission,
           });
         } else {
           targetRecipient = perm.groupJid;
@@ -970,7 +1100,7 @@ async function runNotificationPullCycle() {
         const check = await isNumberOnWhatsApp(notification.number, config.defaultInstanceName);
         preCheckMeta = { whatsappCheck: check };
         if (!check.exists) {
-          const reason = `Number ${notification.number} is not registered on WhatsApp`;
+          const reason = failureReasons.notOnWhatsapp(notification.number);
           log(reason);
 
           await recordFailedNotification({
@@ -981,6 +1111,8 @@ async function runNotificationPullCycle() {
             reason,
             requestPayload,
             extraResponse: preCheckMeta,
+            notOnWhatsapp: true,
+            errorCode: failureCodes.notInWhatsapp,
           });
         } else {
           targetRecipient = check.cleanedNumber;
@@ -1034,13 +1166,17 @@ async function runNotificationPullCycle() {
         await reportNotificationStatusToApp({
           notifications_id: notification.notifications_id,
           notifications_persons_id: notification.notifications_persons_id,
-          ...(notification.group_id ? { group_id: targetRecipient } : {}),
+          ...(notification.group_id ? { group_id: targetRecipient } : { receiver_phone_number: targetRecipient }),
           sent_at: endTime,
           status: 'sent',
         });
 
-        if (afterQuota.sentCount >= afterQuota.dailyQuota) {
-          stopNotificationLoopForQuota(afterQuota);
+        if (quotaState.dailyQuota !== null) {
+          quotaState.consumedQuota += 1;
+        }
+        const postSendQuota = getQuotaStatus();
+        if (!canSendWithQuota(postSendQuota)) {
+          stopNotificationLoopForQuota(postSendQuota);
           return;
         }
       }
@@ -1055,6 +1191,7 @@ async function runNotificationPullCycle() {
         reason: sendErr.message,
         requestPayload,
         extraResponse: { details: sendErr.details ?? null },
+        errorCode: failureCodes.sendFailed,
       });
     }
 
@@ -1082,7 +1219,7 @@ function startNotificationLoop() {
   }
   if (currentSenderPhone) {
     const quota = getQuotaStatus();
-    if (quota.sentCount >= quota.dailyQuota) {
+    if (!canSendWithQuota(quota)) {
       stopNotificationLoopForQuota(quota);
       return;
     }
@@ -1355,7 +1492,7 @@ process.on('unhandledRejection', (reason) =>
     await waitForEvolutionApi(evoSpawnedAtMs, log, safeSaveAuditLog);
     await bootstrapWhatsAppInstance(config.defaultInstanceName);
     startExpressDriver();
-    startHealthReporter();
+    await startHealthReporter();
     if (isInstanceReady && currentSenderPhone) {
       const devicesOk = await checkLinkedDevicesAndSync(config.defaultInstanceName);
       if (devicesOk) {

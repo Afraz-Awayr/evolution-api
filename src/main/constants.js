@@ -170,14 +170,6 @@ const evoEndpoints = Object.freeze({
       method: 'POST',
       path: (instanceName) => `/baileys/getUSyncDevices/${encodeURIComponent(instanceName)}`,
     },
-    getUSyncDevicesWithDetails: {
-      method: 'POST',
-      path: (instanceName) => `/baileys/getUSyncDevicesWithDetails/${encodeURIComponent(instanceName)}`,
-    },
-    removeLinkedDevice: {
-      method: 'POST',
-      path: (instanceName) => `/baileys/removeLinkedDevice/${encodeURIComponent(instanceName)}`,
-    },
   }),
 });
 
@@ -219,6 +211,29 @@ const config = Object.freeze({
 
 const evoBaseUrl = `http://${config.evoHost}:${config.evoPort}`;
 
+const failureCodes = Object.freeze({
+  notInWhatsapp: 1,
+  invalidGroupId: 2,
+  senderPhoneUnavailable: 3,
+  groupParticipantsUnavailable: 4,
+  notGroupParticipant: 5,
+  groupAdminOnly: 6,
+  noGroupPermission: 7,
+  sendFailed: 8,
+});
+
+const failureReasons = Object.freeze({
+  invalidGroupId: 'Invalid group_id provided',
+  senderPhoneUnavailable: 'Connected sender phone number is unavailable',
+  groupParticipantsUnavailable: (groupJid) => `Could not retrieve participants for group ${groupJid}`,
+  notGroupParticipant: (senderPhone, groupJid) =>
+    `Connected number ${senderPhone} is not a participant of group ${groupJid}`,
+  groupAdminOnly: (groupLabel, senderPhone) =>
+    `Group "${groupLabel}" only allows admins to send messages and ${senderPhone} is not an admin`,
+  noGroupPermission: (groupId) => `No permission to send message to group ${groupId}`,
+  notOnWhatsapp: (phoneNumber) => `Number ${phoneNumber} is not registered on WhatsApp`,
+});
+
 module.exports = {
   logNames,
   defaults,
@@ -227,6 +242,8 @@ module.exports = {
   trackedEnvKeys,
   auditEventTypes,
   auditStatus,
+  failureCodes,
+  failureReasons,
   evoEndpoints,
   evoLogPatterns,
   evoCommand,
